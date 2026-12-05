@@ -1,0 +1,2517 @@
+-- teamsolver v1 alpha by osk4rrv
+-- build: v1 alpha core 4.6, 05122026
+
+-- defaults
+local teamsolver_ffi_ok, teamsolver_ffi = pcall(require, "ffi")
+local teamsolver_bit = require("bit")
+local author = "osk4rrv"
+local build = "v1 alpha core 4.6"
+local name = "TeamSolver"
+local website = "https://teamsolver.lol/"
+local telegram = "https://t.me/teamsolver"
+local accent = {163, 247, 160} -- main color of TeamSolver
+local accent_hex = string.format("\a%02X%02X%02XFF", accent[1], accent[2], accent[3])
+
+-- debug lines stay even when detailed console output is off [debug/alpha]
+local teamsolver_debug = {lines = {}, first = 1, last = 0, bytes = 0, dirty = false, last_flush = -10}
+function teamsolver_debug.append(message)
+    local clean = tostring(message):gsub("\a%x%x%x%x%x%x%x%x", ""):gsub("[%z\1-\31\127]", " ")
+    local line = string.format("[%.3f] ", globals.realtime()) .. clean:sub(1, 8192)
+    teamsolver_debug.last = teamsolver_debug.last + 1
+    teamsolver_debug.lines[teamsolver_debug.last] = line
+    teamsolver_debug.bytes = teamsolver_debug.bytes + #line + 1
+    while teamsolver_debug.last - teamsolver_debug.first + 1 > 3000 or teamsolver_debug.bytes > 1024 * 1024 do
+        local old = teamsolver_debug.lines[teamsolver_debug.first]
+        teamsolver_debug.bytes = teamsolver_debug.bytes - #old - 1
+        teamsolver_debug.lines[teamsolver_debug.first] = nil
+        teamsolver_debug.first = teamsolver_debug.first + 1
+    end
+    teamsolver_debug.dirty = true
+end
+function teamsolver_debug.snapshot()
+    local lines = {"[TeamSolver] " .. build .. " debug log", "Only TeamSolver diagnostics; score and miss reason do not prove server yaw."}
+    if teamsolver_debug.first > 1 then lines[#lines + 1] = "Older lines discarded by the bounded buffer." end
+    for i = teamsolver_debug.first, teamsolver_debug.last do lines[#lines + 1] = teamsolver_debug.lines[i] end
+    return table.concat(lines, "\n") .. "\n"
+end
+function teamsolver_debug.directory()
+    local root = "teamsolver/"
+    if type(vtable_bind) == "function" then
+        pcall(function()
+            local create = vtable_bind("filesystem_stdio.dll", "VFileSystem017", 22,
+                "void (__thiscall*)(void*, const char*, const char*)")
+            create("teamsolver", "MOD")
+            -- output goes to the game dir
+            if teamsolver_ffi_ok and teamsolver_ffi.os == "Windows" and teamsolver_ffi.abi("32bit") then
+                local get_directory = vtable_bind("engine.dll", "VEngineClient014", 36, "const char*(__thiscall*)(void*)")
+                local pointer = get_directory()
+                if pointer ~= nil and pointer ~= teamsolver_ffi.NULL then
+                    local directory = teamsolver_ffi.string(pointer):gsub("\\", "/")
+                    if directory ~= "" and not directory:find("[%z\1-\31]") then
+                        root = directory:gsub("/+$", "") .. "/teamsolver/"
+                    end
+                end
+            end
+        end)
+    end
+    return root
+end
+function teamsolver_debug.flush(force)
+    local now = globals.realtime()
+    if not force and (not teamsolver_debug.dirty or now - teamsolver_debug.last_flush < 10) then return true end
+    teamsolver_debug.last_flush = now
+    if type(writefile) ~= "function" then return false, "writefile unavailable" end
+    if not teamsolver_debug.path then
+        local ok, stamp = pcall(function() return client.unix_time() end)
+        local id = tostring(ok and type(stamp) == "number" and math.floor(stamp) or 0) .. "-" .. math.floor(now * 1000)
+        teamsolver_debug.session_name = "debug-" .. id .. ".log"
+        local root = teamsolver_debug.directory()
+        teamsolver_debug.path = root .. teamsolver_debug.session_name
+        teamsolver_debug.latest_path = root .. "debug-latest.log"
+    end
+    local text = teamsolver_debug.snapshot()
+    local function save(path)
+        local ok, result = pcall(writefile, path, text)
+        if not ok or result == false then return false end
+        if type(readfile) == "function" then
+            local read_ok, content = pcall(readfile, path)
+            return read_ok and content == text
+        end
+        return true
+    end
+    if not save(teamsolver_debug.path) or not save(teamsolver_debug.latest_path) then
+        local fallback = "teamsolver/" .. teamsolver_debug.session_name
+        if teamsolver_debug.path == fallback or not save(fallback) or not save("teamsolver/debug-latest.log") then
+            return false, "cannot save/verify " .. teamsolver_debug.path
+        end
+        teamsolver_debug.path, teamsolver_debug.latest_path = fallback, "teamsolver/debug-latest.log"
+    end
+    teamsolver_debug.dirty = false
+    return true, teamsolver_debug.path
+end
+function teamsolver_debug.copy()
+    teamsolver_debug.flush(true)
+    local text = teamsolver_debug.snapshot()
+    local ok, clipboard = pcall(require, "gamesense/clipboard")
+    if ok and type(clipboard) == "table" and type(clipboard.set) == "function" then
+        local copied, result = pcall(clipboard.set, text)
+        if copied and result ~= false then return true, "Debug logs copied to clipboard" end
+    end
+    if type(vtable_bind) == "function" then
+        local copied = pcall(function()
+            local set = vtable_bind("vgui2.dll", "VGUI_System010", 9, "void (__thiscall*)(void*, const char*, int)")
+            set(text, #text)
+        end)
+        if copied then return true, "Debug logs copied to clipboard" end
+    end
+    return false, "Clipboard unavailable; use Save debug logs and teamsolver/debug-latest.log"
+end
+function teamsolver_debug.filter(enabled)
+    local owner = teamsolver_debug.filter_owner
+    if not enabled then
+        if owner then
+            local owned = true
+            for i = 1, #owner do
+                local item = owner[i]
+                local ok, current = pcall(item.ref[item.get], item.ref)
+                if not ok or current ~= item.last then owned = false; break end
+            end
+            if owned then
+                for i = #owner, 1, -1 do
+                    local item = owner[i]
+                    pcall(item.ref[item.set], item.ref, item.saved)
+                end
+            end
+            teamsolver_debug.filter_owner = nil
+        end
+        return true
+    end
+    if owner then return true end
+    owner = {}
+    -- console filter [alpha] / muting cs bullshit
+
+    for _, spec in ipairs({{"developer", "int", 0},
+        {"con_filter_text", "string", "__teamsolver_engine_spew_muted__"},
+        {"con_filter_text_out", "string", ""}, {"con_filter_enable", "int", 1}}) do
+        local ok, ref = pcall(function() return cvar[spec[1]] end)
+        if not ok or not ref then return false, "Console filter cvars unavailable" end
+        local getter, setter = "get_" .. spec[2], "set_" .. spec[2]
+        local read_ok, saved = pcall(ref[getter], ref)
+        if not read_ok or saved == nil then return false, "Cannot read console filter" end
+        owner[#owner + 1] = {ref = ref, get = getter, set = setter, saved = saved, last = saved, target = spec[3]}
+    end
+    teamsolver_debug.filter_owner = owner
+    for i = 1, #owner do
+        local item = owner[i]
+        local ok, result = pcall(item.ref[item.set], item.ref, item.target)
+        if not ok or result == false then
+            local read_ok, current = pcall(item.ref[item.get], item.ref)
+            if read_ok and current == item.target then item.last = item.target end
+            teamsolver_debug.filter(false)
+            return false, "Cannot set console filter"
+        end
+        item.last = item.target
+    end
+    return true
+end
+function teamsolver_debug.pump()
+    local ok, why = teamsolver_debug.flush(false)
+    if not ok and teamsolver_debug.save_error ~= why then
+        teamsolver_debug.save_error = why
+        teamsolver_debug.append("[TeamSolver] SAVE ERROR | " .. why)
+        client.color_log(245, 164, 126, "[TeamSolver] SAVE ERROR | " .. why)
+    elseif ok then teamsolver_debug.save_error = nil end
+end
+
+local function color_text(before, green, after)
+    return (before or "") .. accent_hex .. green .. "\r" .. (after or "")
+end
+
+local function log(message, r, g, b)
+    teamsolver_debug.append("[" .. name .. "] " .. tostring(message))
+    client.color_log(accent[1], accent[2], accent[3], "[" .. name .. "] \0")
+    client.color_log(r or 230, g or 230, b or 230, message)
+end
+-- console text with a gradient
+local function span(from, to, text)
+    return {from = from, to = to, text = text}
+end
+-- yaw of the local player, used to estimate their backtrack on deaths
+local function look_yaw()
+    if type(client.camera_angles) ~= "function" then return nil end
+    local ok, pitch, yaw = pcall(client.camera_angles)
+    if not ok then return nil end
+    yaw = teamsolver_num(yaw)
+    if yaw == nil then yaw = teamsolver_num(pitch) end
+    return yaw and teamsolver_yaw(yaw) or nil
+end
+-- ffi shit
+local teamsolver_mem = {
+    ready = false,
+    anim_offset = 0x9960, -- checked in script
+    layer_offset = 0x3914, -- from hysteria 
+    layer_count = 13
+}
+
+local function teamsolver_num(value)
+    value = tonumber(value)
+    if value == nil or value ~= value or math.abs(value) == math.huge then return nil end
+    return value
+end
+
+local function teamsolver_clamp(value, low, high)
+    return math.max(low, math.min(high, value))
+end
+
+local function teamsolver_yaw(value)
+    return (value + 180) % 360 - 180
+end
+
+local function teamsolver_player(index)
+    return type(index) == "number" and index % 1 == 0 and index >= 1 and index <= 64
+        and entity.get_classname(index) == "CCSPlayer" and not entity.is_dormant(index)
+end
+
+-- ffi off = empty reads
+function teamsolver_mem.get_anim() return nil end
+function teamsolver_mem.get_layer() return nil end
+function teamsolver_mem.get_layers() return {} end
+
+local function teamsolver_init()
+    assert(teamsolver_ffi_ok, tostring(teamsolver_ffi))
+    assert(teamsolver_ffi.os == "Windows" and teamsolver_ffi.abi("32bit"), "32-bit CS:GO required")
+
+    local function teamsolver_type(key, def)
+        if not pcall(teamsolver_ffi.typeof, key) then teamsolver_ffi.cdef(def) end
+        return teamsolver_ffi.typeof(key)
+    end
+
+    -- own naming for ffi to prevent sex with other scripts
+    teamsolver_type("teamsolver_vec3_t", [[
+        typedef struct { float x, y, z; } teamsolver_vec3_t;
+    ]])
+    teamsolver_type("teamsolver_anim_v3_t", [[
+        typedef struct {
+            char pad0[0x6C];
+            float last_time;
+            int frame;
+            float step;
+            float eye_yaw;
+            float pitch;
+            float body_yaw;
+            float last_body_yaw;
+            float move_yaw;
+            float move_goal;
+            float move_delta;
+            char pad1[4];
+            float cycle;
+            float move_weight;
+            char pad2[4];
+            float duck;
+            float land_duck;
+            char pad3[4];
+            teamsolver_vec3_t pos;
+            teamsolver_vec3_t last_pos;
+            float vel_x;
+            float vel_y;
+            char pad4[0x1C];
+            float speed;
+            float up_speed;
+            float run_frac;
+            float walk_frac;
+            float duck_frac;
+            float move_time;
+            float stop_time;
+            bool on_ground;
+            bool landing;
+            char pad5[6];
+            float air_time;
+            float last_z;
+            float land_scale;
+            float run_blend;
+            char pad6[0x214];
+            float min_yaw;
+            float max_yaw;
+        } teamsolver_anim_v3_t;
+    ]])
+    teamsolver_type("teamsolver_layer_t", [[
+        typedef struct {
+            char pad0[0x14];
+            int order;
+            int seq;
+            float prev_cycle;
+            float weight;
+            float weight_delta;
+            float rate;
+            float cycle;
+            char pad1[8];
+        } teamsolver_layer_t;
+    ]])
+
+    -- client.dll keeps -58/+58 at 0x334/0x338 not 0x330/0x334
+    assert(teamsolver_ffi.sizeof("teamsolver_anim_v3_t") == 0x33C, "bad anim size")
+    assert(teamsolver_ffi.offsetof("teamsolver_anim_v3_t", "eye_yaw") == 0x78, "bad eye offset")
+    assert(teamsolver_ffi.offsetof("teamsolver_anim_v3_t", "run_blend") == 0x11C, "bad run offset")
+    assert(teamsolver_ffi.offsetof("teamsolver_anim_v3_t", "min_yaw") == 0x334, "bad min yaw offset")
+    assert(teamsolver_ffi.offsetof("teamsolver_anim_v3_t", "max_yaw") == 0x338, "bad max yaw offset")
+    assert(teamsolver_ffi.sizeof("teamsolver_layer_t") == 0x38, "bad layer size")
+
+    local teamsolver_read_native
+    if teamsolver_ffi.C ~= nil then
+        local ok, fn = pcall(function()
+            teamsolver_ffi.cdef[[
+                int __stdcall teamsolver_read_memory(
+                    void* process, const void* address, void* buffer,
+                    size_t size, size_t* bytes_read
+                ) __asm__("ReadProcessMemory");
+            ]]
+            return teamsolver_ffi.C.teamsolver_read_memory
+        end)
+        if ok and (type(fn) == "cdata" or type(fn) == "function") then teamsolver_read_native = fn end
+    end
+
+    local teamsolver_process = teamsolver_read_native and teamsolver_ffi.cast("void*", -1) or nil
+    local teamsolver_ptr_size = teamsolver_ffi.sizeof("void*")
+    local teamsolver_anim_type = teamsolver_ffi.typeof("teamsolver_anim_v3_t[1]")
+    local teamsolver_layer_type = teamsolver_ffi.typeof("teamsolver_layer_t[1]")
+    assert(teamsolver_read_native or type(teamsolver_ffi.copy) == "function", "FFI copy unavailable")
+    teamsolver_mem.reader = teamsolver_read_native and "process" or "client"
+
+    local function teamsolver_valid(ptr)
+        return ptr ~= nil and tonumber(teamsolver_ffi.cast("uintptr_t", ptr)) >= 0x10000
+    end
+
+    local function teamsolver_read(ptr, buffer, size)
+        if not teamsolver_valid(ptr) then return false end
+        if teamsolver_read_native then
+            local bytes = teamsolver_ffi.new("size_t[1]")
+            return teamsolver_read_native(teamsolver_process, ptr, buffer, size, bytes) ~= 0
+                and tonumber(bytes[0]) == size
+        end
+        return pcall(teamsolver_ffi.copy, buffer, teamsolver_ffi.cast("const void*", ptr), size)
+    end
+
+    local function teamsolver_ptr(ptr)
+        local buffer = teamsolver_ffi.new("void*[1]")
+        if teamsolver_read(ptr, buffer, teamsolver_ptr_size) and teamsolver_valid(buffer[0]) then
+            return buffer[0]
+        end
+    end
+
+    local teamsolver_list = client.create_interface("client.dll", "VClientEntityList003")
+    assert(teamsolver_valid(teamsolver_list), "entity list missing")
+    local teamsolver_table = teamsolver_ptr(teamsolver_list)
+    assert(teamsolver_table ~= nil, "entity table missing")
+    local teamsolver_method = teamsolver_ptr(teamsolver_ffi.cast("const char*", teamsolver_table)
+        + 3 * teamsolver_ptr_size)
+    assert(teamsolver_method ~= nil, "entity call missing")
+    local teamsolver_get = teamsolver_ffi.cast("void*(__thiscall*)(void*, int)", teamsolver_method)
+
+    local function teamsolver_base(index)
+        if not teamsolver_player(index) then return nil end
+        local ptr = teamsolver_get(teamsolver_list, index)
+        if teamsolver_valid(ptr) then return teamsolver_ffi.cast("const char*", ptr) end
+    end
+
+    function teamsolver_mem.get_anim(index)
+        local base = teamsolver_base(index)
+        if base == nil then return nil end
+        local ptr = teamsolver_ptr(base + teamsolver_mem.anim_offset)
+        if ptr == nil then return nil end
+        local buffer = teamsolver_ffi.new(teamsolver_anim_type)
+        if not teamsolver_read(ptr, buffer, teamsolver_ffi.sizeof(buffer)) then return nil end
+
+        local anim = buffer[0]
+        local data = {}
+        local fields = {
+            "last_time", "frame", "step", "eye_yaw", "pitch", "body_yaw", "last_body_yaw",
+            "move_yaw", "move_goal", "move_delta", "cycle", "move_weight", "duck", "land_duck",
+            "vel_x", "vel_y", "speed", "up_speed", "run_frac", "walk_frac", "duck_frac",
+            "move_time", "stop_time", "air_time", "last_z", "land_scale", "run_blend", "min_yaw", "max_yaw"
+        }
+        for i = 1, #fields do
+            local key = fields[i]
+            data[key] = teamsolver_num(anim[key])
+        end
+        if data.eye_yaw == nil or data.body_yaw == nil or data.duck == nil
+            or math.abs(data.eye_yaw) > 360 or math.abs(data.body_yaw) > 360
+            or data.duck < 0 or data.duck > 1 then return nil end
+        data.on_ground, data.landing = anim.on_ground, anim.landing
+        data.pos = {x = tonumber(anim.pos.x), y = tonumber(anim.pos.y), z = tonumber(anim.pos.z)}
+        data.last_pos = {x = tonumber(anim.last_pos.x), y = tonumber(anim.last_pos.y), z = tonumber(anim.last_pos.z)}
+        for _, pos in ipairs({data.pos, data.last_pos}) do
+            pos.x, pos.y, pos.z = teamsolver_num(pos.x), teamsolver_num(pos.y), teamsolver_num(pos.z)
+        end
+        return data
+    end
+
+    local function teamsolver_layers(index)
+        local base = teamsolver_base(index)
+        if base ~= nil then return teamsolver_ptr(base + teamsolver_mem.layer_offset) end
+    end
+
+    local function teamsolver_layer(ptr, id)
+        local buffer = teamsolver_ffi.new(teamsolver_layer_type)
+        if not teamsolver_read(teamsolver_ffi.cast("const char*", ptr) + id * 0x38, buffer, 0x38) then
+            return nil
+        end
+        local layer = buffer[0]
+        local data = {id = id, order = tonumber(layer.order), seq = tonumber(layer.seq)}
+        for _, key in ipairs({"prev_cycle", "weight", "weight_delta", "rate", "cycle"}) do
+            data[key] = teamsolver_num(layer[key])
+            if data[key] == nil then return nil end
+        end
+        if data.seq < 0 or data.seq > 65535 or data.weight < 0 or data.weight > 1
+            or data.cycle < 0 or data.cycle > 1 then return nil end
+        return data
+    end
+
+    function teamsolver_mem.get_layer(index, id)
+        if type(id) ~= "number" or id % 1 ~= 0 or id < 0 or id >= teamsolver_mem.layer_count then return nil end
+        local ptr = teamsolver_layers(index)
+        if ptr ~= nil then return teamsolver_layer(ptr, id) end
+    end
+
+    function teamsolver_mem.get_layers(index)
+        local layers = {}
+        local ptr = teamsolver_layers(index)
+        if ptr == nil then return layers end
+        for id = 0, teamsolver_mem.layer_count - 1 do
+            layers[id + 1] = teamsolver_layer(ptr, id)
+            if layers[id + 1] == nil then return {} end
+        end
+        return layers
+    end
+
+    teamsolver_mem.ready = true
+end
+
+local teamsolver_ok, teamsolver_error = pcall(teamsolver_init)
+if not teamsolver_ok then log("FFI unavailable: " .. tostring(teamsolver_error), 255, 130, 100) end
+
+-- netprops
+local function teamsolver_prop(index, prop, slot)
+    local ok, x, y, z = pcall(entity.get_prop, index, prop, slot)
+    if ok then return teamsolver_num(x), teamsolver_num(y), teamsolver_num(z) end
+end
+
+local function teamsolver_xyz(index, prop)
+    local x, y, z = teamsolver_prop(index, prop)
+    if x ~= nil and y ~= nil and z ~= nil then return {x = x, y = y, z = z} end
+end
+
+function teamsolver_mem.get_lby(index)
+    if teamsolver_player(index) then return teamsolver_prop(index, "m_flLowerBodyYawTarget") end
+end
+
+function teamsolver_mem.get_speed(index)
+    if not teamsolver_player(index) then return nil end
+    local vel = teamsolver_xyz(index, "m_vecVelocity")
+    if vel then return math.sqrt(vel.x * vel.x + vel.y * vel.y) end
+end
+
+function teamsolver_mem.get_poses(index)
+    if not teamsolver_player(index) then return nil end
+    local poses = {}
+    for slot = 0, 23 do
+        poses[slot + 1] = teamsolver_prop(index, "m_flPoseParameter", slot)
+        if poses[slot + 1] == nil then return nil end
+    end
+    return poses
+end
+
+function teamsolver_mem.get_player(index)
+    if not teamsolver_player(index) then return nil end
+    local pos = teamsolver_xyz(index, "m_vecOrigin")
+    local vel = teamsolver_xyz(index, "m_vecVelocity")
+    local pitch, yaw = teamsolver_prop(index, "m_angEyeAngles")
+    local flags = teamsolver_prop(index, "m_fFlags")
+    local sim_time = teamsolver_prop(index, "m_flSimulationTime")
+    if pos == nil or vel == nil or pitch == nil or yaw == nil or flags == nil or sim_time == nil then return nil end
+    return {
+        index = index, pos = pos, vel = vel, pitch = pitch, eye_yaw = yaw,
+        lby = teamsolver_mem.get_lby(index), sim_time = sim_time, flags = flags,
+        on_ground = teamsolver_bit.band(flags, 1) ~= 0,
+        duck = teamsolver_prop(index, "m_flDuckAmount"),
+        health = teamsolver_prop(index, "m_iHealth")
+    }
+end
+
+-- takes an index or a saved anim
+function teamsolver_mem.get_delta(value)
+    local anim = type(value) == "table" and value or teamsolver_mem.get_anim(value)
+    if anim == nil then return nil end
+    return math.abs(teamsolver_yaw(anim.eye_yaw - anim.body_yaw))
+end
+
+function teamsolver_mem.get_bounds(value)
+    local anim = type(value) == "table" and value or teamsolver_mem.get_anim(value)
+    if anim == nil then return nil, nil, "anim" end
+    local low, high = teamsolver_num(anim.min_yaw), teamsolver_num(anim.max_yaw)
+    local duck, walk = teamsolver_num(anim.duck), teamsolver_num(anim.walk_frac)
+    local crouch, blend = teamsolver_num(anim.duck_frac), teamsolver_num(anim.run_blend)
+    if not low or low >= 0 or low < -180 then return nil, nil, "min_yaw" end
+    if not high or high <= 0 or high > 180 then return nil, nil, "max_yaw" end
+    if not duck or duck < 0 or duck > 1 then return nil, nil, "duck" end
+    if not walk then return nil, nil, "walk_frac" end
+    if not crouch then return nil, nil, "duck_frac" end
+    if not blend or blend < 0 or blend > 1 then return nil, nil, "run_blend" end
+    local scale = 1 + (-0.3 * blend - 0.2) * teamsolver_clamp(walk, 0, 1)
+    scale = scale + duck * teamsolver_clamp(crouch, 0, 1) * (0.5 - scale)
+    return math.max(-58, low * scale), math.min(58, high * scale)
+end
+
+function teamsolver_mem.get_limit(value)
+    local low, high = teamsolver_mem.get_bounds(value)
+    if low == nil then return nil end
+    return math.max(math.abs(low), high)
+end
+
+function teamsolver_mem.get_record(index)
+    local player = teamsolver_mem.get_player(index)
+    if player == nil then return nil end
+    local anim = teamsolver_mem.get_anim(index)
+    return {
+        index = index, time = globals.realtime(), tick = globals.tickcount(),
+        player = player, anim = anim, layers = teamsolver_mem.get_layers(index),
+        poses = teamsolver_mem.get_poses(index),
+        delta = anim and teamsolver_mem.get_delta(anim) or nil,
+        limit = anim and teamsolver_mem.get_limit(anim) or nil
+    }
+end
+
+-- alpha tab
+ui.new_label("LUA", "A", color_text("Alpha ", "settings"))
+local off_water = ui.new_checkbox("LUA", "A", color_text("Turn off ", "watermark"))
+local off_clan = ui.new_checkbox("LUA", "A", color_text("Turn off ", "clantag"))
+local off_trash = ui.new_checkbox("LUA", "A", color_text("Turn off ", "trashtalk"))
+local off_details = ui.new_checkbox("LUA", "A", color_text("Turn off ", "detailed logs"))
+local keep_yaw = ui.new_checkbox("LUA", "A", "Keep resolver angle applied")
+local copy_debug = ui.new_button("LUA", "A", "Copy debug logs", function()
+    local ok, message = teamsolver_debug.copy()
+    log(message, ok and 176 or 245, ok and 210 or 164, ok and 173 or 126)
+end)
+local save_debug = ui.new_button("LUA", "A", "Save debug logs", function()
+    local ok, message = teamsolver_debug.flush(true)
+    log(ok and ("Debug logs saved: " .. message) or ("SAVE ERROR | " .. message))
+end)
+ui.set(keep_yaw, true)
+
+-- rage tab
+ui.new_label("RAGE", "Other", span(accent, {106, 224, 235}, "TeamSolver "))
+local general = ui.new_checkbox("RAGE", "Other", color_text("Enable ", "Team", "Solver"))
+local resolver_type = ui.new_combobox("RAGE", "Other", color_text("Resolver ", "type"),
+    "Automatic", "Animstate", "LBY")
+local unused_hint = ui.new_label("RAGE", "Other", "Prediction and learning: not implemented")
+local console_filter = ui.new_checkbox("RAGE", "Other", color_text("Console ", "filter"))
+local prediction = ui.new_combobox("RAGE", "Other", color_text("Prediction ", "system"),
+    "Brute Force", "Extrapolation", "OFF")
+local extrapolation_ticks = ui.new_slider("RAGE", "Other", color_text("Extrapolation ", "ticks"),
+    1, 12, 5, true, "t")
+local brute_safety = ui.new_slider("RAGE", "Other", color_text("Brute Force ", "safety"),
+    1, 3, 2, true, "", 1, {[1] = "Safe", [2] = "Mid-safe", [3] = "Unsafe"})
+local learn = ui.new_checkbox("RAGE", "Other", color_text("Learning ", "system"))
+local modes = ui.new_multiselect("RAGE", "Other", color_text("Helper ", "modes"),
+    "Resolve defensive (alpha)")
+local lagcomp_prediction = ui.new_checkbox("RAGE", "Other",
+    color_text("Include ", "Lag Comp", " prediction in Extrapolation"))
+local consolelog = ui.new_checkbox("RAGE", "Other", color_text("Console ", "aimbot", " logs"))
+
+local function defensive_on()
+    local selected = ui.get(modes) or {}
+    for i = 1, #selected do
+        if selected[i] == "Resolve defensive (alpha)" then return true end
+    end
+    return false
+end
+
+-- resolver state
+local teamsolver_run = {
+    players = {}, owned = {}, blocked = {}, generation = {}, users = {},
+    stats = {}, methods = {}, contexts = {}, gates = {}, notes = {}, results = 0, reported = 0,
+    sync = {network = 0, rejected = 0, retries = 0, recovered = 0, skipped = 0,
+        setup_command = 0, run_command = 0, pre_render = 0},
+    plist_stats = {sets = 0, set_failed = 0, cycles = 0, changes = 0, verify_failed = 0, shot_lost = 0}
+}
+local force_field, yaw_field, correction_field = "Force body yaw", "Force body yaw value", "Correction active"
+local native_ok, native_ref = pcall(ui.reference, "RAGE", "Other", "Anti-aim correction")
+if not native_ok then native_ref = nil end
+
+local function baseline_state(current)
+    if not current then return "unknown" end
+    if current.force then return "override" end
+    if not current.correction then return "default off" end
+    if native_ref then
+        local ok, enabled = pcall(ui.get, native_ref)
+        if ok then return enabled and "native" or "default off" end
+    end
+    return "default unknown"
+end
+
+local function details_on()
+    return ui.get(general) and not ui.get(off_details)
+end
+
+local function detail(text, bad)
+    if details_on() then
+        log(text, bad and 245 or 176, bad and 164 or 210, bad and 126 or 173)
+    else
+        teamsolver_debug.append("[" .. name .. "] " .. text)
+    end
+end
+
+local function player_key(index)
+    if type(index) ~= "number" or index < 1 or index > 64 then return nil end
+    if entity.get_classname(index) ~= "CCSPlayer" then return nil end
+    local ok, steam = pcall(entity.get_steam64, index)
+    if ok and steam and tostring(steam) ~= "0" and tostring(steam) ~= "" then return tostring(steam) end
+    return "slot:" .. index .. ":" .. (teamsolver_run.generation[index] or 0)
+end
+
+local function read_plist(index)
+    if type(plist) ~= "table" or type(plist.get) ~= "function" then return nil end
+    local a, force = pcall(plist.get, index, force_field)
+    local b, yaw = pcall(plist.get, index, yaw_field)
+    local c, correction = pcall(plist.get, index, correction_field)
+    yaw = teamsolver_num(yaw)
+    if not a or not b or not c or type(force) ~= "boolean" or yaw == nil or type(correction) ~= "boolean" then return nil end
+    return {force = force, yaw = yaw, correction = correction}
+end
+
+local function same_yaw(a, b)
+    return a and b and a.force == b.force and a.yaw == b.yaw
+end
+
+local function write_field(index, field, value)
+    local stats = teamsolver_run.plist_stats
+    if type(plist) ~= "table" or type(plist.set) ~= "function" then
+        stats.set_failed = stats.set_failed + 1
+        return false
+    end
+    stats.sets = stats.sets + 1
+    local ok, result = pcall(plist.set, index, field, value)
+    if not ok or result == false then stats.set_failed = stats.set_failed + 1 end
+    return ok and result ~= false
+end
+
+local function write_plist(index, owner, wanted, restore)
+    local order = restore and {"force", "yaw"} or {"yaw", "force"}
+    local fields = {force = force_field, yaw = yaw_field}
+    local good = true
+    if owner.keep and not restore then teamsolver_run.plist_stats.cycles = teamsolver_run.plist_stats.cycles + 1 end
+    for i = 1, #order do
+        local key = order[i]
+        if owner.keep or owner.last[key] ~= wanted[key] then
+            if write_field(index, fields[key], wanted[key]) then
+                owner.last[key] = wanted[key]
+            else
+                good = false
+                if not restore then return false end
+            end
+        end
+    end
+    local verified = same_yaw(read_plist(index), wanted)
+    if not verified then teamsolver_run.plist_stats.verify_failed = teamsolver_run.plist_stats.verify_failed + 1 end
+    return good and verified
+end
+
+local function release_player(index, force_retry)
+    local owner = teamsolver_run.owned[index]
+    if not owner then return true end
+    if player_key(index) ~= owner.key then teamsolver_run.owned[index] = nil; return true end
+    if not force_retry and owner.retry and globals.realtime() < owner.retry then return false end
+    local current = read_plist(index)
+    if not current then owner.retry = globals.realtime() + 0.5; return false end
+    if not owner.keep and not same_yaw(current, owner.last) then
+        teamsolver_run.owned[index] = nil
+        teamsolver_run.blocked[index] = owner.key
+        detail("YIELD " .. index .. " | settings changed outside TeamSolver", true)
+        return true
+    end
+    if write_plist(index, owner, owner.saved, true) then
+        teamsolver_run.owned[index] = nil
+        return true
+    end
+    owner.retry = globals.realtime() + 0.5
+    if not owner.warned then
+        detail("RESTORE " .. index .. " | player-list write failed; will retry", true)
+        owner.warned = true
+    end
+    return false
+end
+
+local function restore_all(force_retry)
+    local indices = {}
+    for index in pairs(teamsolver_run.owned) do indices[#indices + 1] = index end
+    for i = 1, #indices do release_player(indices[i], force_retry) end
+end
+
+local function reset_resolver()
+    restore_all(true)
+    teamsolver_run.players, teamsolver_run.blocked, teamsolver_run.notes = {}, {}, {}
+end
+
+function teamsolver_run.clear_overrides()
+    reset_resolver()
+    local cleared, failed = 0, 0
+    for index = 1, 64 do
+        if player_key(index) and entity.is_enemy(index) then
+            local current = read_plist(index)
+            if not current then
+                failed = failed + 1
+            elseif current.force then
+                local wrote = write_field(index, force_field, false)
+                local after = wrote and read_plist(index)
+                if after and not after.force then
+                    teamsolver_run.owned[index], teamsolver_run.blocked[index] = nil, nil
+                    cleared = cleared + 1
+                else
+                    failed = failed + 1
+                end
+            end
+        end
+    end
+    log(string.format("RECOVERY | cleared %d forced-yaw overrides | failed: %d | Correction active preserved", cleared, failed))
+    return cleared, failed
+end
+ui.new_button("LUA", "A", "Reset forced yaw", teamsolver_run.clear_overrides)
+
+local function reset_stats()
+    teamsolver_run.stats, teamsolver_run.methods, teamsolver_run.contexts, teamsolver_run.gates = {}, {}, {}, {}
+    teamsolver_run.results, teamsolver_run.reported = 0, 0
+    for key in pairs(teamsolver_run.sync) do teamsolver_run.sync[key] = 0 end
+    for key in pairs(teamsolver_run.plist_stats) do teamsolver_run.plist_stats[key] = 0 end
+end
+
+local teamsolver_core = {}
+do
+    local function diff(a, b) return teamsolver_yaw(a - b) end
+    local function speed(player) return math.sqrt(player.vel.x ^ 2 + player.vel.y ^ 2) end
+    local function distance(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2) end
+    local function median(values)
+        table.sort(values)
+        local n = #values
+        if n == 0 then return nil end
+        return n % 2 == 1 and values[(n + 1) / 2] or (values[n / 2] + values[n / 2 + 1]) * 0.5
+    end
+    local function approach(goal, value, step)
+        return teamsolver_yaw(value + teamsolver_clamp(diff(goal, value), -step, step))
+    end
+
+    function teamsolver_core.mode(mode)
+        return mode == "Automatic" or mode == "Animstate" or mode == "LBY"
+    end
+
+    function teamsolver_core.result(mode, reason, player)
+        return {mode = mode, valid = false, reason = reason, sim_time = player and player.sim_time}
+    end
+
+    function teamsolver_core.clear(state)
+        state.history = {}
+        state.move, state.body, state.next_body, state.pick, state.switch = nil, nil, nil, nil, nil
+        state.behavior, state.guard = nil, nil
+    end
+
+    -- test bullshit
+    function teamsolver_core.attach(record, anim)
+        record.anim = anim and {eye_yaw = anim.eye_yaw, body_yaw = anim.body_yaw,
+            last_time = anim.last_time, duck = anim.duck, on_ground = anim.on_ground} or nil
+        record.raw, record.bad, record.model, record.anim_time = nil, nil, nil, nil
+        record.bounds_error, record.bounds_read = nil, nil
+        record.low, record.high = -58, 58
+        if not anim then record.bad = "ffi"; return end
+        if not teamsolver_num(anim.eye_yaw) or not teamsolver_num(anim.body_yaw) then record.bad = "anim angles"; return end
+        if math.abs(diff(anim.eye_yaw, record.player.eye_yaw)) > 5 then record.bad = "eye mismatch"; return end
+        if anim.on_ground ~= record.player.on_ground then record.bad = "ground mismatch"; return end
+        if anim.duck and record.player.duck and math.abs(anim.duck - record.player.duck) > 0.2 then
+            record.bad = "duck mismatch"; return
+        end
+        local stamp = teamsolver_num(anim.last_time)
+        if not stamp then record.bad = "anim time unavailable"; return end
+        if stamp and record.previous_anim_time and stamp <= record.previous_anim_time then
+            record.bad = "anim stale"; return
+        end
+        -- eyes can stay the same across packets while the body lags behind so match the anim to this sim tick aswell
+        if math.abs(stamp - record.sim) > record.interval * 0.5 then
+            record.bad = "anim time mismatch"; return
+        end
+        local pos = anim.pos
+        if pos and teamsolver_num(pos.x) and teamsolver_num(pos.y) and teamsolver_num(pos.z) then
+            local drift = distance(pos, record.player.pos) ^ 2 + (pos.z - record.player.pos.z) ^ 2
+            if drift > math.max(16, record.speed * record.interval * 2) ^ 2 then
+                record.bad = "position mismatch"; return
+            end
+        end
+        local low, high, bad = teamsolver_mem.get_bounds(anim)
+        if low == nil then
+            record.bad, record.bounds_error = "bounds", bad
+            local fields = {}
+            for _, key in ipairs({"min_yaw", "max_yaw", "duck", "walk_frac", "duck_frac", "run_blend"}) do
+                local value = teamsolver_num(anim[key])
+                fields[#fields + 1] = key .. "=" .. (value and string.format("%.5g", value) or "n/a")
+            end
+            record.bounds_read = table.concat(fields, ", ")
+            return
+        end
+        record.low, record.high = low, high
+        local raw = diff(anim.eye_yaw, anim.body_yaw)
+        if raw < low - 1 or raw > high + 1 then record.bad = "range"; return end
+        record.raw, record.anim_time = teamsolver_clamp(raw, low, high), stamp
+        local foot = record.seed or teamsolver_yaw(anim.body_yaw)
+        local offset = teamsolver_clamp(diff(record.player.eye_yaw, foot), low, high)
+        foot = teamsolver_yaw(record.player.eye_yaw - offset)
+        if record.player.on_ground and record.dt > 0 then
+            local target, rate = record.player.lby, 100
+            if record.speed > 0.1 then
+                target, rate = record.player.eye_yaw, 30 + 20 * teamsolver_clamp(anim.run_blend, 0, 1)
+            end
+            if target then foot = approach(target, foot, math.min(record.dt, 0.25) * rate) end
+        end
+        record.model = teamsolver_yaw(record.player.eye_yaw - teamsolver_clamp(diff(record.player.eye_yaw, foot), low, high))
+    end
+
+    function teamsolver_core.push(state, player, anim, now, interval)
+        if not teamsolver_num(interval) or interval <= 0 then interval = 1 / 64 end
+        local history = state.history or {}
+        local previous = history[#history]
+        if previous and player.sim_time == previous.sim then return previous, false end
+        local dt = previous and player.sim_time - previous.sim or 0
+        local prior, actual_dt = previous, dt
+        local position_delta, position_limit
+        if previous and dt > 0 then
+            position_delta = math.sqrt(distance(player.pos, previous.player.pos) ^ 2 + (player.pos.z - previous.player.pos.z) ^ 2)
+            local current_speed = math.sqrt(speed(player) ^ 2 + player.vel.z ^ 2)
+            local previous_speed = math.sqrt(speed(previous.player) ^ 2 + previous.player.vel.z ^ 2)
+            position_limit = math.max(64, math.max(current_speed, previous_speed) * dt * 1.5 + 24)
+        end
+        local reset
+        if previous then
+            if dt < 0 then reset = "time reset"
+            elseif dt > 0.5 then reset = "time gap"
+            elseif now < previous.time then reset = "clock reset"
+            elseif now - previous.time > 0.5 then reset = "sample gap"
+            elseif position_delta and position_delta > position_limit then
+                reset = "position jump"
+            end
+        end
+        if reset then
+            history, previous, dt = {}, nil, 0
+            teamsolver_core.clear(state)
+        end
+        state.history = history
+        local velocity = speed(player)
+        local motion = not player.on_ground and "air" or
+            ((velocity >= 20 or (previous and previous.motion == "moving" and velocity > 5)) and "moving" or
+            (velocity > 2 and "slow" or "idle"))
+        local landed = previous and player.on_ground and not previous.player.on_ground or false
+        local duck_changed = previous and math.abs((player.duck or 0) - (previous.player.duck or 0)) > 0.2
+        local ground_changed = previous and player.on_ground ~= previous.player.on_ground
+        local boundary = reset or (ground_changed and "ground change") or (duck_changed and "duck change")
+            or (previous and motion ~= previous.motion and "motion change")
+        if not state.segment or boundary then state.segment = (state.segment or 0) + 1 end
+        if reset == "time reset" then state.epoch = (state.epoch or 0) + 1 end
+        state.sequence = (state.sequence or 0) + 1
+        if landed or not player.on_ground or duck_changed then state.move, state.body, state.next_body = nil, nil, nil end
+        local gap_ticks = previous and math.max(0, math.floor(dt / interval + 0.5) - 1) or 0
+        local record = {
+            player = player, sim = player.sim_time, time = now, dt = dt, interval = interval,
+            speed = velocity, motion = motion, landed = landed, reset = reset,
+            id = state.sequence, segment = state.segment, epoch = state.epoch or 0,
+            boundary = boundary, actual_dt = actual_dt, sim_gap_ticks = gap_ticks,
+            position_delta = position_delta, position_limit = position_limit,
+            -- estimate from sim time
+            choke = gap_ticks,
+            yaw_delta = prior and diff(player.eye_yaw, prior.player.eye_yaw) or 0,
+            pitch_delta = prior and (player.pitch or 0) - (prior.player.pitch or 0) or 0,
+            seed = previous and not boundary and previous.model or nil,
+            previous_anim_time = previous and (previous.anim_time or previous.previous_anim_time),
+            count = #history + 1
+        }
+        if previous and dt > 0 then
+            record.travel_speed = distance(player.pos, previous.player.pos) / dt
+            record.speed_bad = velocity > 20 and record.travel_speed < 2
+                or (velocity < 2 and record.travel_speed > 40)
+                or record.travel_speed > math.max(velocity, previous.speed) + 80
+        end
+        local changed = previous and player.lby and previous.player.lby
+            and math.abs(diff(player.lby, previous.player.lby)) > 1
+        if record.speed_bad then
+            state.move, state.body, state.next_body = nil, nil, nil
+        elseif player.on_ground and not landed and not duck_changed then
+            if motion == "moving" then
+                state.body = nil
+                if player.lby and previous and previous.motion == "moving"
+                    and not record.speed_bad and not previous.speed_bad then
+                    state.move = {yaw = player.lby, time = player.sim_time, pos = player.pos, segment = record.segment}
+                    state.next_body = player.sim_time + 0.22
+                else
+                    state.move, state.next_body = nil, nil
+                end
+            elseif changed and previous and previous.player.on_ground and not previous.speed_bad then
+                local due = state.next_body
+                local timed = due and previous.sim <= due + interval and player.sim_time >= due - interval or false
+                local rapid = state.body and player.sim_time - state.body.time < 0.2 or false
+                state.body = {yaw = player.lby, time = player.sim_time, timed = timed, rapid = rapid,
+                    observed = dt > 0 and dt <= math.max(interval * 2.5, 0.02), segment = record.segment}
+                state.next_body = player.sim_time + 1.1
+                record.body_update = true
+            end
+        end
+        record.move, record.body, record.next_body = state.move, state.body, state.next_body
+        teamsolver_core.attach(record, anim)
+        history[#history + 1] = record
+        while #history > 48 or (#history > 1 and record.sim - history[1].sim > 1.5) do table.remove(history, 1) end
+        return record, true
+    end
+
+    -- visible eye phases group
+    function teamsolver_core.classify(state)
+        local history = state.history or {}
+        local record = history[#history]
+        if not record then return {kind = "warming", samples = 0, phases = 0} end
+        if record.behavior then return record.behavior end
+        local samples = {}
+        for i = #history, math.max(1, #history - 31), -1 do
+            local old = history[i]
+            if old.segment ~= record.segment or record.sim - old.sim > 1.2 or old.dt > 0.25 then break end
+            table.insert(samples, 1, old)
+        end
+        local out = {kind = "complex", samples = #samples, phases = 0, tolerance = 12, size = 0}
+        local function finish(kind)
+            out.kind = kind
+            record.behavior, state.behavior = out, out
+            return out
+        end
+        if #samples < 4 then return finish("warming") end
+        local travel, small, positive, negative, turns, last_sign = 0, 0, 0, 0, 0, nil
+        for i = 2, #samples do
+            local step = diff(samples[i].player.eye_yaw, samples[i - 1].player.eye_yaw)
+            travel = travel + math.abs(step)
+            if math.abs(step) >= 2 then
+                if math.abs(step) <= 55 then small = small + 1 end
+                local sign = step > 0
+                if sign then positive = positive + 1 else negative = negative + 1 end
+                if last_sign ~= nil and last_sign ~= sign then turns = turns + 1 end
+                last_sign = sign
+            end
+        end
+        if #samples >= 6 and travel >= 40 and turns <= 2 then
+            local changes = positive + negative
+            if changes >= 4 and small >= changes * 0.85 then
+                return finish(math.max(positive, negative) >= changes * 0.85 and "spin" or "sway")
+            end
+        end
+        local clusters, assigned = {}, {}
+        for i = 1, #samples do
+            local yaw = samples[i].player.eye_yaw
+            local nearest, error
+            for j = 1, #clusters do
+                local delta = math.abs(diff(yaw, clusters[j].center))
+                if not error or delta < error then nearest, error = j, delta end
+            end
+            if not nearest or error > out.tolerance then
+                if #clusters < 4 then
+                    clusters[#clusters + 1] = {anchor = yaw, center = yaw, values = {}}
+                    nearest = #clusters
+                else
+                    nearest = nil
+                end
+            end
+            assigned[i] = nearest or 0
+            if nearest then
+                local cluster = clusters[nearest]
+                cluster.values[#cluster.values + 1] = diff(yaw, cluster.anchor)
+                cluster.center = teamsolver_yaw(cluster.anchor + median(cluster.values))
+            end
+        end
+        local supported, rejected, worst = 0, 0, 0
+        for i = 1, #clusters do
+            local cluster = clusters[i]
+            if #cluster.values >= 2 then
+                supported = supported + 1
+                for j = 1, #cluster.values do
+                    worst = math.max(worst, math.abs(diff(cluster.anchor + cluster.values[j], cluster.center)))
+                end
+            end
+        end
+        local switches, held, last, transitions = 0, false, nil, {}
+        for i = 1, #samples do
+            local phase = assigned[i]
+            if phase == 0 or #clusters[phase].values < 2 then
+                rejected, last = rejected + 1, nil
+            else
+                if last then
+                    if phase == last then
+                        held = true
+                    else
+                        switches = switches + 1
+                        transitions[last] = transitions[last] or {}
+                        transitions[last][phase] = (transitions[last][phase] or 0) + 1
+                    end
+                end
+                last = phase
+            end
+        end
+        out.switches, out.rejected, out.phases = switches, rejected, supported
+        local phase = assigned[#samples]
+        if phase == 0 or #clusters[phase].values < 2 or rejected > math.max(1, math.floor(#samples * 0.1)) then
+            return finish("complex")
+        end
+        if supported == 1 and rejected == 0 then return finish("stable") end
+        if supported < 2 or #samples - rejected < math.max(6, supported * 2)
+            or switches < math.max(2, supported) or worst > 12 then return finish("complex") end
+        local coherent, total = 0, 0
+        for _, next_phases in pairs(transitions) do
+            local best = 0
+            for _, count in pairs(next_phases) do best, total = math.max(best, count), total + count end
+            coherent = coherent + best
+        end
+        if total == 0 or coherent / total < 0.65 then return finish("complex") end
+        for i = 1, #clusters do
+            for j = i + 1, #clusters do
+                if #clusters[i].values >= 2 and #clusters[j].values >= 2 then
+                    out.size = math.max(out.size, math.abs(diff(clusters[i].center, clusters[j].center)))
+                end
+            end
+        end
+        if out.size < 25 then return finish("complex") end
+        local phase_rank = 0
+        for i = 1, phase do
+            if #clusters[i].values >= 2 then phase_rank = phase_rank + 1 end
+        end
+        out.phase, out.center, out.grouped, out.held = phase_rank, clusters[phase].center, true, held
+        return finish(supported == 2 and (held and "held jitter" or "jitter") or supported .. "-phase")
+    end
+
+    function teamsolver_core.defensive(state, record)
+        if not record.guard_base then
+            local previous = state.guard or {phase = "normal", clean = 0}
+            record.guard_base = {phase = previous.phase, clean = previous.clean, reason = previous.reason}
+        end
+        local base = record.guard_base
+        local behavior = record.behavior or {}
+        local pitch_jump = math.abs(record.pitch_delta) >= 35
+        local irregular = math.abs(record.yaw_delta) >= 60 and not behavior.grouped
+            and behavior.kind ~= "spin" and behavior.kind ~= "sway"
+        local mismatch = record.bad and record.bad ~= "ffi"
+        local hard = record.reset
+        local clean = not record.reset and record.dt > 0 and record.dt <= 0.5 + record.interval * 0.5
+        local guard = {phase = "normal", clean = 0}
+        if hard then
+            guard.phase, guard.reason = "quarantine", hard
+        elseif base.phase == "quarantine" or base.phase == "recovering" then
+            guard.clean = clean and base.clean + 1 or 0
+            guard.reason = base.reason
+            guard.phase = guard.clean >= 3 and ((mismatch or pitch_jump or irregular) and "suspect" or "normal")
+                or (guard.clean >= 2 and "recovering" or "quarantine")
+        elseif pitch_jump or irregular or mismatch then
+            guard.phase = "suspect"
+            guard.reason = mismatch and record.bad or (pitch_jump and "pitch change" or "yaw change")
+        end
+        if guard.phase == "normal" then guard.reason = nil
+        elseif guard.phase == "suspect" then
+            guard.reason = mismatch and record.bad or (pitch_jump and "pitch change" or "yaw change")
+        end
+        record.guard, state.guard = guard, guard
+        return guard
+    end
+
+    -- anti lby break shit 
+    function teamsolver_core.lby_watch(state, record)
+        if record.lby_watch then return record.lby_watch end
+        local history, player = state.history or {}, record.player
+        local out = {kind = "warming", run = 0, changes = 0, allow_update = false}
+        local function finish(kind, reason)
+            out.kind, out.reason = kind, reason
+            record.lby_watch = out
+            return out
+        end
+        if not player.on_ground then return finish("air", "air") end
+        if player.lby == nil then return finish("missing", "lby missing") end
+        local previous = history[#history - 1]
+        if record.speed_bad or (previous and previous.segment == record.segment and previous.speed_bad) then
+            out.block_all = true
+            return finish("motion mismatch", "lby motion mismatch")
+        end
+        if record.motion == "moving" then return finish("moving") end
+        local samples = {}
+        for i = #history, math.max(1, #history - 47), -1 do
+            local old = history[i]
+            if old.segment ~= record.segment or record.sim - old.sim > 1.2
+                or not old.player.on_ground or old.player.lby == nil or old.speed_bad or old.dt > 0.25 then break end
+            table.insert(samples, 1, old)
+        end
+        for i = #samples, 1, -1 do
+            if math.abs(diff(samples[i].player.lby, player.lby)) > 2 then break end
+            out.run = out.run + 1
+        end
+        local last_change, last_irregular, irregular_reason
+        for i = 2, #samples do
+            local old, before = samples[i], samples[i - 1]
+            local magnitude = math.abs(diff(old.player.lby, before.player.lby))
+            if magnitude > 2 then
+                out.changes = out.changes + 1
+                local observed = old.dt > 0 and old.dt <= math.max(old.interval * 2.5, 0.02)
+                if last_change and observed and last_change.observed then
+                    local age = old.sim - last_change.sim
+                    if magnitude >= 15 and last_change.magnitude >= 15 then
+                        if age <= 0.25 and math.abs(diff(old.player.lby, last_change.from)) <= 3 then
+                            last_irregular, irregular_reason = old.sim, "lby flick return"
+                        elseif age < 0.2 then
+                            last_irregular, irregular_reason = old.sim, "rapid lby updates"
+                        end
+                    end
+                end
+                last_change = {sim = old.sim, from = before.player.lby, magnitude = magnitude, observed = observed}
+            end
+        end
+        out.last_change = last_change and last_change.sim
+        if last_irregular and (record.sim - last_irregular <= 0.2 or out.run < 3) then
+            return finish("unstable", irregular_reason)
+        end
+        if out.run < 2 then
+            return finish(last_change and "pending" or "warming", "lby update unconfirmed")
+        end
+        out.allow_update = true
+        out.timing_observed = record.body and record.body.observed or false
+        return finish("steady", record.body and not out.timing_observed and "lby timing uncertain" or nil)
+    end
+
+    local function add(candidates, record, family, name, raw, score, strong)
+        if not teamsolver_num(raw) or raw < record.low - 1 or raw > record.high + 1 then return false end
+        local rounded = raw >= 0 and math.floor(raw + 0.5) or math.ceil(raw - 0.5)
+        candidates[#candidates + 1] = {
+            family = family, name = name, raw = raw,
+            yaw = teamsolver_clamp(rounded, math.ceil(record.low), math.floor(record.high)),
+            score = teamsolver_clamp(score, 0, 0.97), strong = strong or false
+        }
+        return true
+    end
+
+    local function lby(state, record, candidates, profile)
+        local player, history = record.player, state.history
+        if not player.on_ground then return "air" end
+        if record.landed then return "landing" end
+        if not player.lby then return "lby missing" end
+        if #history < 2 then return "warming" end
+        if profile.block_all then return profile.reason end
+        local penalty = math.min(record.choke, 12) * 0.008 + (record.speed_bad and 0.1 or 0)
+        local added = false
+        if record.motion == "moving" and record.move and not record.speed_bad then
+            added = add(candidates, record, "LBY", "lby moving", diff(player.eye_yaw, player.lby), 0.88 - penalty, record.choke <= 4) or added
+        end
+        if profile.allow_update and record.body and record.body.segment == record.segment then
+            local age = record.sim - record.body.time
+            if age <= 0.2 then
+                local score = record.body.timed and profile.timing_observed and 0.78 or 0.74
+                if record.body.rapid then score = score - 0.18 end
+                added = add(candidates, record, "LBY", "lby update", diff(player.eye_yaw, record.body.yaw),
+                    score - age * 0.3 - penalty) or added
+            end
+        end
+        if record.motion ~= "moving" and record.move then
+            local age = record.sim - record.move.time
+            if age <= 0.22 + record.interval and distance(player.pos, record.move.pos) <= 24 and not record.speed_bad then
+                added = add(candidates, record, "LBY", "lby stop", diff(player.eye_yaw, record.move.yaw),
+                    0.83 - age * 0.25 - penalty) or added
+            end
+        end
+        if profile.allow_update and (record.motion == "idle" or record.motion == "slow") then
+            local stable = 0
+            for i = #history, math.max(1, #history - 5), -1 do
+                local old = history[i]
+                if old.segment ~= record.segment or old.speed_bad or not old.player.on_ground or not old.player.lby or record.sim - old.sim > 0.25
+                    or math.abs(diff(player.lby, old.player.lby)) > 2 then break end
+                stable = stable + 1
+            end
+            if stable >= 3 then
+                local score = 0.6 + math.min(stable - 3, 3) * 0.01 - penalty
+                if record.motion == "slow" then score = score - 0.08 end
+                added = add(candidates, record, "LBY", "lby stable", diff(player.eye_yaw, player.lby), score) or added
+            end
+        end
+        return added and "ready" or profile.reason or "lby unconfirmed"
+    end
+
+    local function anim(state, record, candidates, behavior, guarded)
+        if record.bad then return record.bad end
+        local values = {}
+        local window = math.min(1.2, math.max(behavior.grouped and 0.75 or 0.3, record.dt * 4 + record.interval))
+        for i = #state.history, math.max(1, #state.history - 31), -1 do
+            local old = state.history[i]
+            if old.segment ~= record.segment or record.sim - old.sim > window then break end
+            local phase = not behavior.grouped or math.abs(diff(old.player.eye_yaw, behavior.center)) <= behavior.tolerance
+            local usable = old.raw and not old.bad
+                and (not guarded or not old.guard or old.guard.phase ~= "quarantine")
+            if phase and usable then values[#values + 1] = old.raw end
+        end
+        local needed = record.motion == "air" and 4 or 3
+        record.phase_samples = #values
+        if #values < needed then return behavior.grouped and "phase warming" or "warming" end
+        local center = median(values)
+        local errors, worst = {}, 0
+        for i = 1, #values do
+            errors[i] = math.abs(values[i] - center)
+            worst = math.max(worst, errors[i])
+        end
+        local spread = median(errors) or 0
+        record.spread = spread
+        if worst > 18 or math.abs(record.raw - center) > 12 then return "anim unstable" end
+        local score = 0.55 + math.min(#values - 1, 4) * 0.045 - spread * 0.008
+        score = score - math.min(record.choke, 12) * 0.008 - (record.speed_bad and 0.08 or 0)
+        if record.motion == "air" then score = score - 0.08 end
+        if record.landed then score = score - 0.12 end
+        if behavior.grouped then score = score - 0.03 end
+        local model = record.model and diff(record.player.eye_yaw, record.model)
+        local fit = model and math.abs(model - record.raw)
+
+        if fit and fit > 15 and not behavior.grouped then
+            score = score - math.min(0.08, (fit - 15) * 0.003)
+        end
+        local added = add(candidates, record, "Animstate", behavior.grouped and "anim phase" or "anim stable", center, score)
+        return added and "ready" or "anim outside bounds"
+    end
+
+    function teamsolver_core.solve(state, mode, guarded)
+        local history = state.history or {}
+        local record = history[#history]
+        local out = teamsolver_core.result(mode, "warming", record and record.player)
+        local function reject(reason, support)
+            state.pick, state.switch = nil, nil
+            out.reason, out.support = reason, support
+            return out
+        end
+        if not record then return out end
+        local player = record.player
+        record.decision = nil
+        out.eye, out.body, out.lby = player.eye_yaw, record.anim and record.anim.body_yaw, player.lby
+        out.anim_eye, out.anim_stamp = record.anim and record.anim.eye_yaw, record.anim and record.anim.last_time
+        out.anim_delta = out.anim_eye and diff(out.anim_eye, player.eye_yaw)
+        out.anim_time_delta = out.anim_stamp and (out.anim_stamp - record.sim) / record.interval
+        out.anim_phase, out.anim_attempts, out.anim_initial_bad = record.anim_phase, record.anim_attempts, record.anim_initial_bad
+        out.low, out.high, out.motion, out.choke = record.low, record.high, record.motion, record.choke
+        out.records, out.next_body = #history, record.next_body
+        out.bounds_error, out.bounds_read = record.bounds_error, record.bounds_read
+        out.sample_id, out.segment, out.epoch = record.id, record.segment, record.epoch
+        out.reset, out.sim_gap_ticks = record.reset, record.sim_gap_ticks
+        out.position_delta, out.position_limit = record.position_delta, record.position_limit
+        local behavior = teamsolver_core.classify(state)
+        local guard = teamsolver_core.defensive(state, record)
+        local lby_profile = teamsolver_core.lby_watch(state, record)
+        out.behavior, out.phase, out.phases = behavior.kind, behavior.phase, behavior.phases
+        out.jitter = behavior.grouped or false
+        out.quality, out.quality_reason, out.defensive = guard.phase, guard.reason, guarded or false
+        out.lby_state, out.lby_reason, out.lby_run = lby_profile.kind, lby_profile.reason, lby_profile.run
+        if record.bounds_error then
+            out.auto_reason = "invalid yaw bounds"
+            return reject("bounds")
+        end
+        if guarded and (guard.phase == "quarantine" or guard.phase == "recovering") then
+            return reject("defensive " .. guard.phase)
+        end
+        if #history < 2 then return reject("warming") end
+        local candidates = {}
+        local lby_reason = mode ~= "Animstate" and lby(state, record, candidates, lby_profile) or nil
+        local anim_reason = mode ~= "LBY" and anim(state, record, candidates, behavior, guarded) or nil
+        out.phase_samples = record.phase_samples
+        if #candidates == 0 then
+            return reject(mode == "LBY" and lby_reason or anim_reason or lby_reason or "no candidate")
+        end
+
+        for i = 1, #candidates do
+            local a = candidates[i]
+            for j = 1, #candidates do
+                local b = candidates[j]
+                if a.family ~= b.family and math.abs(a.raw - b.raw) <= 8 then
+                    a.agrees = true
+                    break
+                end
+            end
+        end
+        table.sort(candidates, function(a, b)
+            if a.score == b.score then return a.name < b.name end
+            return a.score > b.score
+        end)
+        local best, eligible = nil, {}
+        local list = {}
+        for i = 1, math.min(4, #candidates) do
+            local c = candidates[i]
+            list[#list + 1] = string.format("%s %+d/%.2f", c.name, c.yaw, c.score)
+        end
+        out.candidates = table.concat(list, ", ")
+        for i = 1, #candidates do
+            local candidate = candidates[i]
+            local threshold = candidate.family == "Animstate" and 0.62 or (mode == "LBY" and 0.6 or 0.68)
+            if candidate.score + 0.000001 >= threshold then
+                eligible[#eligible + 1] = candidate
+                best = best or candidate
+            end
+        end
+        if not best then return reject("low support", candidates[1].score) end
+        if mode == "Automatic" then
+            for i = 1, #eligible do
+                local other = eligible[i]
+                if other.family ~= best.family and not best.strong and not other.strong
+                    and math.abs(best.raw - other.raw) >= 20 and best.score - other.score <= 0.100001 then
+                    out.auto_reason = "candidate disagreement"
+                    return reject(out.auto_reason, best.score)
+                end
+            end
+        end
+        local previous = state.pick
+        if previous and previous.segment == record.segment and record.sim - previous.sim <= 0.25 then
+            for i = 1, #eligible do
+                local current = eligible[i]
+                if current.family == previous.family and current.name == previous.name
+                    and best.score - current.score <= 0.035 and (not best.strong or current.strong) then
+                    best = current
+                    break
+                end
+            end
+        end
+        -- rounded zero is no correction and just masks the default yaw
+        if best.yaw == 0 then return reject("neutral estimate", best.score) end
+        state.switch = nil
+        state.pick = {name = best.name, family = best.family, sim = record.sim, segment = record.segment}
+        out.valid, out.reason, out.yaw, out.raw = true, "ready", best.yaw, best.raw
+        out.method, out.support, out.agrees = best.name, best.score, best.agrees or false
+        -- keep decision
+        record.decision = {method = out.method, yaw = out.yaw, support = out.support, mode = mode,
+            behavior = out.behavior, quality = out.quality, segment = out.segment}
+        return out
+    end
+
+    -- fresh is checked every cmd even if sim time didnt move
+    function teamsolver_core.fresh(state, now)
+        local record = state.history and state.history[#state.history]
+        if not record then return false end
+        local limit = teamsolver_clamp(record.dt * 1.5 + record.interval, 0.1, 0.25)
+        return now >= record.time and now - record.time <= limit, limit
+    end
+
+    function teamsolver_core.match(state, tick, interval)
+        if not state or not teamsolver_num(tick) or not teamsolver_num(interval) or interval <= 0 then return {kind = "unknown"} end
+        local nearest, error_ticks
+        for _, record in ipairs(state.history or {}) do
+            local error = math.abs(record.sim / interval - tick)
+            if not nearest or error < error_ticks then nearest, error_ticks = record, error end
+        end
+        if not nearest or error_ticks > 1.1 then return {kind = "missing"} end
+        local choice = nearest.decision
+        return {
+            kind = error_ticks <= 0.51 and "exact" or "near", sim = nearest.sim,
+            yaw = choice and choice.yaw, method = choice and choice.method,
+            support = choice and choice.support, ticks = error_ticks
+        }
+    end
+end
+
+local function angle_text(value)
+    value = teamsolver_num(value)
+    return value and string.format("%.1f", value) or "n/a"
+end
+
+local function source_text(out)
+    if not out then return "n/a" end
+    local text = string.format("eye %s / body %s / lby %s / bounds %s..%s",
+        angle_text(out.eye), angle_text(out.body), angle_text(out.lby), angle_text(out.low), angle_text(out.high))
+    if out.bounds_error then
+        text = text .. " / invalid " .. out.bounds_error .. " / raw: " .. out.bounds_read
+    end
+    if out.method then text = text .. " / method " .. out.method .. string.format(" / support %.2f", out.support) end
+    if out.motion then text = text .. " / state " .. out.motion end
+    if out.behavior then text = text .. " / pattern " .. out.behavior end
+    if out.phase then text = text .. string.format(" / phase %d/%d (%d samples)", out.phase, out.phases, out.phase_samples or 0) end
+    if out.quality then text = text .. " / quality " .. out.quality .. (out.quality_reason and (": " .. out.quality_reason) or "") end
+    if out.lby_state then
+        text = text .. " / lby guard " .. out.lby_state .. (out.lby_reason and (": " .. out.lby_reason) or "")
+    end
+    if out.auto_reason then text = text .. " / auto guard " .. out.auto_reason end
+    if out.defensive ~= nil then text = text .. " / defensive " .. (out.defensive and "on" or "off") end
+    if out.records then text = text .. " / records " .. out.records .. " / estimated choke " .. (out.choke or 0) end
+    if out.segment then text = text .. " / segment " .. out.segment .. " / sample " .. out.sample_id end
+    if out.position_delta and (out.reset or out.position_delta > 64) then
+        text = text .. string.format(" / position step %.1f / limit %.1f", out.position_delta, out.position_limit)
+    end
+    if out.anim_phase then
+        text = text .. string.format(" / anim eye %s / eye delta %s / anim stamp %s / sim %s / read %s / attempts %d",
+            angle_text(out.anim_eye), angle_text(out.anim_delta),
+            out.anim_stamp and string.format("%.4f", out.anim_stamp) or "n/a",
+            out.sim_time and string.format("%.4f", out.sim_time) or "n/a", out.anim_phase, out.anim_attempts or 1)
+        if out.anim_time_delta then text = text .. string.format(" / time delta %+.2f ticks", out.anim_time_delta) end
+        if out.anim_initial_bad then text = text .. " / initial reject " .. out.anim_initial_bad end
+    end
+    return text
+end
+
+local function notice(index, state)
+    if not ui.get(general) or not state.output then return end
+    local out = state.output
+    local signature = out.reason .. ":" .. (out.method or out.bounds_error or "") .. ":" .. (out.yaw or "")
+        .. ":" .. (out.lby_state or "") .. ":" .. (state.actual or "")
+    local note = teamsolver_run.notes[index]
+    local now = globals.realtime()
+    if note and (note.signature == signature or now - note.time < 1) then return end
+    teamsolver_run.notes[index] = {signature = signature, time = now}
+    local candidate = out.yaw and string.format("%+d deg", out.yaw) or "n/a"
+    local target = tostring(entity.get_player_name(index) or index):gsub("[%z\1-\31\127]", " ")
+    detail(string.format("CHECK %s | %s | candidate: %s | gate: %s | actual: %s | read: %s | native yaw: unavailable",
+        target, out.mode, candidate, out.reason,
+        state.actual or "pending", source_text(out)), not out.valid)
+end
+
+local function collect_players()
+    if not ui.get(general) then return end
+    local mode = ui.get(resolver_type)
+    if not teamsolver_core.mode(mode) then return end
+    local now, interval = globals.realtime(), globals.tickinterval()
+    if not teamsolver_num(interval) or interval <= 0 then interval = 1/64 end
+    local seen = {}
+    local players = entity.get_players(true) or {}
+    for i = 1, #players do
+        local index = players[i]
+        if teamsolver_player(index) and entity.is_alive(index) and entity.is_enemy(index) then
+            seen[index] = true
+            local key = player_key(index)
+            local state = teamsolver_run.players[index]
+            if state and state.key ~= key then release_player(index, true); state = nil end
+            if not state then state = {key = key}; teamsolver_run.players[index] = state end
+            state.last_seen, state.suspended = now, nil
+            local sim = teamsolver_prop(index, "m_flSimulationTime")
+            if sim == nil then
+                teamsolver_core.clear(state)
+                state.sim, state.fresh, state.player = nil, nil, nil
+                state.output = teamsolver_core.result(mode, "netprops")
+                release_player(index)
+            elseif state.sim ~= sim then
+                local player = teamsolver_mem.get_player(index)
+                state.sim, state.fresh, state.player = sim, now, player
+                if not player or not player.health or player.health <= 0 then
+                    state.output = teamsolver_core.result(mode, "netprops", player)
+                    teamsolver_core.clear(state)
+                    state.sim, state.fresh, state.player = nil, nil, nil
+                else
+                    local anim = teamsolver_mem.ready and teamsolver_mem.get_anim(index) or nil
+                    local record = teamsolver_core.push(state, player, anim, now, interval)
+                    record.anim_phase, record.anim_attempts, record.anim_initial_bad = "net_update_end", 1, record.bad
+                    local sync = teamsolver_run.sync
+                    sync.network = sync.network + 1
+                    if record.bad then sync.rejected = sync.rejected + 1 end
+                    if record.reset then release_player(index, true) end
+                    state.output = teamsolver_core.solve(state, mode, defensive_on())
+                end
+                if not state.output.valid then
+                    local why = state.output.reason
+                    teamsolver_run.gates[why] = (teamsolver_run.gates[why] or 0) + 1
+                    release_player(index)
+                end
+            end
+        end
+    end
+    local remove = {}
+    for index, state in pairs(teamsolver_run.players) do
+        if not seen[index] then
+            release_player(index, true)
+            state.suspended = true
+            state.output = teamsolver_core.result(mode, "not observed", state.player)
+            if player_key(index) ~= state.key or not entity.is_alive(index)
+                or now - (state.last_seen or now) > 1 then remove[#remove + 1] = index end
+        end
+    end
+    for i = 1, #remove do
+        local index = remove[i]
+        release_player(index, true)
+        teamsolver_run.players[index], teamsolver_run.notes[index] = nil, nil
+    end
+end
+
+local function refresh_animation(index, state, phase)
+    if state.suspended or not teamsolver_mem.ready or ui.get(resolver_type) == "LBY" then return end
+    if not teamsolver_core.fresh(state, globals.realtime()) then return end
+    local history = state.history
+    local record = history and history[#history]
+    if not record or not record.bad then return end
+    if not teamsolver_player(index) or not entity.is_alive(index) or player_key(index) ~= state.key then return end
+    local token = phase == "pre_render" and globals.realtime() or globals.tickcount()
+    record.retry_phases = record.retry_phases or {}
+    if record.retry_phases[phase] == token then return end
+    record.retry_phases[phase] = token
+    local sync = teamsolver_run.sync
+    if teamsolver_prop(index, "m_flSimulationTime") ~= record.sim then
+        sync.skipped = sync.skipped + 1
+        return
+    end
+    local anim = teamsolver_mem.get_anim(index)
+    sync.retries = sync.retries + 1
+    if teamsolver_prop(index, "m_flSimulationTime") ~= record.sim then
+        sync.skipped = sync.skipped + 1
+        return
+    end
+    record.anim_attempts = (record.anim_attempts or 1) + 1
+    record.anim_phase = phase
+    teamsolver_core.attach(record, anim)
+    if not record.bad then
+        sync.recovered, sync[phase] = sync.recovered + 1, sync[phase] + 1
+    end
+    state.output = teamsolver_core.solve(state, ui.get(resolver_type), defensive_on())
+end
+
+local function refresh_pending_animations()
+    if not ui.get(general) or not teamsolver_core.mode(ui.get(resolver_type)) then return end
+    for index, state in pairs(teamsolver_run.players) do refresh_animation(index, state, "pre_render") end
+end
+
+local function apply_player(index, state, phase)
+    if state.suspended then state.actual = "not observed"; release_player(index); return end
+    local mode = ui.get(resolver_type)
+    local fresh = teamsolver_core.fresh(state, globals.realtime())
+    local history = state.history
+    local record = history and history[#history]
+    refresh_animation(index, state, phase)
+    if not fresh and state.output and state.output.reason ~= "netprops" then
+        state.output = teamsolver_core.result(mode, "stale", state.player)
+        state.output.motion = record and record.motion
+        state.output.behavior = record and record.behavior and record.behavior.kind
+        state.output.quality = "stale"
+        state.pick = nil
+    end
+    local out = state.output
+    local current = read_plist(index)
+    local owner = teamsolver_run.owned[index]
+    if owner and current and not same_yaw(current, owner.last) then
+        if owner.keep then
+            if fresh and out and out.valid then
+                teamsolver_run.plist_stats.changes = teamsolver_run.plist_stats.changes + 1
+                local now = globals.realtime()
+                if not owner.keep_notice or now - owner.keep_notice >= 5 then
+                    owner.keep_notice = now
+                    detail(string.format("PLIST_REAPPLY %d | observed force %s / yaw %s | wanted force true / yaw %s | phase %s | origin unknown",
+                        index, tostring(current.force), tostring(current.yaw), tostring(out.yaw), phase), true)
+                end
+            end
+        else
+            detail(string.format("CONFLICT %d | forced-yaw settings changed | force %s -> %s | yaw %s -> %s",
+                index, tostring(owner.last.force), tostring(current.force), tostring(owner.last.yaw), tostring(current.yaw)), true)
+            teamsolver_run.blocked[index] = state.key
+            teamsolver_run.owned[index] = nil
+            owner = nil
+        end
+    end
+    if teamsolver_run.blocked[index] == state.key then
+        if current and not current.force then
+            teamsolver_run.blocked[index] = nil
+            detail("RESUME " .. index .. " | external Force body yaw released")
+        else
+            state.actual = "external"
+            return
+        end
+    end
+    if not current then state.actual = "plist unavailable"; release_player(index); return end
+    if not owner and current.force then
+        state.actual = "override"
+        if not state.override_warned then
+            state.override_warned = true
+            log("BLOCKED " .. tostring(entity.get_player_name(index) or index)
+                .. " | Force body yaw was already enabled; origin unknown"
+                .. " | Alpha settings -> Reset forced yaw clears leftover overrides", 245, 164, 126)
+        end
+        return
+    end
+    state.override_warned = nil
+
+    local local_player = entity.get_local_player()
+    local active = local_player and local_player > 0 and entity.is_alive(local_player)
+    if not active or not entity.is_alive(index) or not teamsolver_player(index) then
+        state.actual = "inactive"
+        release_player(index)
+        return
+    end
+    if not out or not out.valid then
+        if not release_player(index) then state.actual = "restore pending"; return end
+        current = read_plist(index)
+        state.actual = baseline_state(current)
+        return
+    end
+
+    if not owner then
+        owner = {
+            key = state.key,
+            keep = ui.get(keep_yaw),
+            saved = {force = current.force, yaw = current.yaw, correction = current.correction},
+            last = {force = current.force, yaw = current.yaw}
+        }
+        teamsolver_run.owned[index] = owner
+    elseif owner.retry then
+        state.actual = "restore pending"
+        release_player(index)
+        return
+    end
+    if write_plist(index, owner, {force = true, yaw = out.yaw}, false) then
+        owner.output, owner.sample_time = out, record and record.time
+        owner.write_phase = phase
+        state.actual, state.applied = "teamsolver", out.yaw
+    else
+        state.actual, state.applied = "write failed", nil
+        release_player(index, true)
+    end
+end
+
+local function run_resolver(phase)
+    if not ui.get(general) then
+        restore_all()
+        return
+    end
+    local mode = ui.get(resolver_type)
+    if not teamsolver_core.mode(mode) then restore_all(); return end
+    for index, state in pairs(teamsolver_run.players) do
+        state.applied = nil
+        apply_player(index, state, phase)
+        notice(index, state)
+    end
+    local pending = {}
+    for index, owner in pairs(teamsolver_run.owned) do
+        if owner.retry then pending[#pending + 1] = index end
+    end
+    for i = 1, #pending do release_player(pending[i]) end
+end
+
+local function resolver_snapshot(index, tick)
+    local state = teamsolver_run.players[index]
+    local out = state and state.output
+    local mode = ui.get(resolver_type)
+    local actual = state and state.actual or "unknown"
+    local current = read_plist(index)
+    local owner = teamsolver_run.owned[index]
+    local sample_time = state and state.fresh
+    if not current then
+        actual = "plist unavailable"
+    elseif owner then
+        if not same_yaw(current, owner.last) then
+            teamsolver_run.plist_stats.shot_lost = teamsolver_run.plist_stats.shot_lost + 1
+            actual = "external"
+        elseif owner.output and current.force and current.yaw == owner.output.yaw then
+            -- network update may have made a new candidate since the last plist write
+            actual, out, sample_time = "teamsolver", owner.output, owner.sample_time
+        else
+            actual = "restore pending"
+        end
+    elseif state and teamsolver_run.blocked[index] == state.key then
+        actual = "external"
+    else
+        actual = baseline_state(current)
+    end
+    local baseline = baseline_state(owner and current and {force = owner.saved.force,
+        yaw = owner.saved.yaw, correction = current.correction} or current)
+    local motion = out and out.motion or "unknown"
+    return {
+        key = state and state.key or player_key(index), mode = mode,
+        candidate = out and out.yaw, valid = out and out.valid or false,
+        reason = out and out.reason or "no sample", actual = actual,
+        source = source_text(out),
+        applied = actual == "teamsolver" and current.yaw or nil,
+        baseline = baseline,
+        motion = motion, sim_time = out and out.sim_time,
+        behavior = out and out.behavior or "unknown", quality = out and out.quality or "unknown",
+        quality_reason = out and out.quality_reason, defensive = out and out.defensive,
+        sample_id = out and out.sample_id, segment = out and out.segment,
+        phase = out and out.phase, phases = out and out.phases,
+        lby_state = out and out.lby_state, lby_reason = out and out.lby_reason,
+        auto_reason = out and out.auto_reason,
+        plist_force = current and current.force, plist_yaw = current and current.yaw,
+        plist_correction = current and current.correction,
+        plist_keep = owner and owner.keep or false,
+        plist_expected = owner and string.format("force %s / yaw %s", tostring(owner.last.force), tostring(owner.last.yaw)) or "none",
+        plist_write_phase = owner and owner.write_phase or "none",
+        age = sample_time and globals.realtime() - sample_time or nil,
+        method = actual == "teamsolver" and out and out.method or nil, support = out and out.support,
+        candidates = out and out.candidates,
+        history = teamsolver_core.match(state, tick, globals.tickinterval()),
+    }
+end
+
+local function summary()
+    local totals, shots, hits = {}, 0, 0
+    local arms = {"teamsolver", "native", "external", "override", "other"}
+    for _, arm in ipairs(arms) do totals[arm] = {shots = 0, hits = 0, damage = 0, misses = {}} end
+    for _, bucket in pairs(teamsolver_run.stats) do
+        for arm, group in pairs(bucket) do
+            local total = totals[arm]
+            if total then
+                total.shots, total.hits = total.shots + group.shots, total.hits + group.hits
+                total.damage = total.damage + group.damage
+                shots, hits = shots + group.shots, hits + group.hits
+                for reason, count in pairs(group.misses) do total.misses[reason] = (total.misses[reason] or 0) + count end
+            end
+        end
+    end
+    local function rate(group)
+        return group.shots > 0 and string.format("%d/%d (%.1f%%)", group.hits, group.shots, group.hits/group.shots*100) or "no shots"
+    end
+    detail(string.format("SUMMARY | all: %d/%d | TeamSolver applied: ", hits, shots) .. rate(totals.teamsolver)
+        .. " | default fallback: " .. rate(totals.native)
+        .. " | external: " .. rate(totals.external) .. " | override: " .. rate(totals.override)
+        .. " | other: " .. rate(totals.other)
+        .. " | direct comparison unavailable: these are different situations")
+    local lines = {}
+    for _, arm in ipairs(arms) do
+        local list = {}
+        for reason, count in pairs(totals[arm].misses) do list[#list + 1] = reason .. ":" .. count end
+        table.sort(list)
+        lines[#lines + 1] = (arm == "native" and "fallback" or arm)
+            .. " [" .. (#list > 0 and table.concat(list, ", ") or "none") .. "]"
+    end
+    detail("MISSES | " .. table.concat(lines, " | ") .. " | unknown misses are not proven resolver errors")
+    local methods = {}
+    for method, group in pairs(teamsolver_run.methods) do methods[#methods + 1] = method .. ": " .. rate(group) end
+    table.sort(methods)
+    if #methods > 0 then detail("METHODS | " .. table.concat(methods, " | ") .. " | support is a heuristic score, not a hit probability") end
+    local contexts = {}
+    for context, group in pairs(teamsolver_run.contexts) do
+        contexts[#contexts + 1] = {name = context, group = group}
+    end
+    table.sort(contexts, function(a, b)
+        if a.group.shots == b.group.shots then return a.name < b.name end
+        return a.group.shots > b.group.shots
+    end)
+    local context_lines = {}
+    for i = 1, math.min(6, #contexts) do
+        context_lines[#context_lines + 1] = contexts[i].name .. ": " .. rate(contexts[i].group)
+    end
+    if #context_lines > 0 then detail("CONTEXTS | " .. table.concat(context_lines, " | ")) end
+    local reasons = {}
+    for reason, count in pairs(teamsolver_run.gates) do reasons[#reasons + 1] = reason .. ":" .. count end
+    table.sort(reasons)
+    if #reasons > 0 then detail("GATES | " .. table.concat(reasons, " | ")) end
+    local sync = teamsolver_run.sync
+    detail(string.format("SYNC | network samples: %d | initial anim rejects: %d | retry reads: %d | recovered: %d | setup: %d | run: %d | render: %d | changed-sim skips: %d | retries do not add network observations; GATES count initial network decisions",
+        sync.network, sync.rejected, sync.retries, sync.recovered, sync.setup_command,
+        sync.run_command, sync.pre_render, sync.skipped))
+    local health = teamsolver_run.plist_stats
+    detail(string.format("PLIST_HEALTH | keep: %s | set calls: %d | keep cycles: %d | observed changes: %d | failed sets: %d | failed readbacks: %d | displaced at shot: %d | observed changes do not identify their author",
+        tostring(ui.get(keep_yaw)), health.sets, health.cycles, health.changes,
+        health.set_failed, health.verify_failed, health.shot_lost))
+    teamsolver_run.reported = teamsolver_run.results
+end
+
+local function record_result(shot, hit, reason, damage)
+    if not shot or not shot.resolver then return end
+    local snap = shot.resolver
+    teamsolver_run.results = teamsolver_run.results + 1
+    local arm = snap.actual
+    if arm ~= "teamsolver" and arm ~= "native" and arm ~= "external" and arm ~= "override" then arm = "other" end
+    do
+        local key = tostring(snap.key) .. ":" .. snap.mode .. ":" .. snap.motion
+            .. ":" .. snap.behavior .. ":" .. snap.quality
+        local bucket = teamsolver_run.stats[key] or {}
+        teamsolver_run.stats[key] = bucket
+        local group = bucket[arm] or {shots = 0, hits = 0, damage = 0, misses = {}}
+        bucket[arm] = group
+        group.shots = group.shots + 1
+        if hit then
+            group.hits = group.hits + 1
+            group.damage = group.damage + (teamsolver_num(damage) or 0)
+        else
+            local why = tostring(reason or "unknown")
+            group.misses[why] = (group.misses[why] or 0) + 1
+        end
+    end
+    if arm == "teamsolver" then
+        local method = snap.method or "unknown"
+        local group = teamsolver_run.methods[method] or {shots = 0, hits = 0}
+        teamsolver_run.methods[method] = group
+        group.shots, group.hits = group.shots + 1, group.hits + (hit and 1 or 0)
+        local context = snap.motion .. "/" .. snap.behavior .. "/" .. snap.quality
+        local bucket = teamsolver_run.contexts[context] or {shots = 0, hits = 0}
+        teamsolver_run.contexts[context] = bucket
+        bucket.shots, bucket.hits = bucket.shots + 1, bucket.hits + (hit and 1 or 0)
+    end
+    if teamsolver_run.results - teamsolver_run.reported >= 20 then summary() end
+end
+
+local function detail_shot(shot, hit, event)
+    local snap = shot and shot.resolver
+    if not snap then detail("DETAIL | no shot snapshot; comparison unavailable", true); return end
+    local candidate = snap.candidate and string.format("%+d deg", snap.candidate) or "n/a"
+    local applied = snap.applied and string.format("%+d deg", snap.applied) or "no"
+    local outcome = hit and "hit" or tostring(event.reason or "unknown")
+    local note = hit and "hit alone does not validate the angle"
+        or ((outcome == "?" or outcome == "unknown") and "cause unattributed" or "miss reason is not resolver feedback")
+    detail(string.format("DETAIL #%s | %s | actual: %s | default: %s | candidate: %s | applied: %s | gate: %s | sample: %s | outcome: %s | read: %s | native yaw: unavailable | %s",
+        tostring(shot.id), snap.mode, snap.actual, snap.baseline, candidate, applied,
+        snap.reason, snap.age and string.format("%.0fms", snap.age*1000) or "n/a", outcome, snap.source, note), not hit)
+    local groups = {[0] = "generic", "head", "chest", "stomach", "left arm", "right arm", "left leg", "right leg", "neck"}
+    local wanted = groups[shot.wanted_group] or "unknown"
+    local got = hit and (groups[event.hitgroup] or "unknown") or "miss"
+    local history = snap.history
+    local past = history.kind .. (history.method and string.format(" / %s %+d deg", history.method, history.yaw) or "")
+    detail(string.format("SHOT #%s | wanted: %s / %s dmg | got: %s / %s dmg | bt: %s | tick: %s | flags: %s | history: %s | options: %s",
+        tostring(shot.id), wanted, shot.wanted_damage and string.format("%.0f", shot.wanted_damage) or "n/a",
+        got, hit and tostring(event.damage or 0) or "0", shot.backtrack and string.format("%.4g", shot.backtrack) or "n/a",
+        tostring(shot.tick or "n/a"), shot.flags, past, snap.candidates or "none"), not hit)
+    detail(string.format("PLIST #%s | force: %s | yaw: %s | correction: %s | controller: %s | keep: %s | expected: %s | last write: %s",
+        tostring(shot.id), tostring(snap.plist_force), tostring(snap.plist_yaw),
+        tostring(snap.plist_correction), snap.actual, tostring(snap.plist_keep),
+        snap.plist_expected, snap.plist_write_phase))
+end
+
+client.set_event_callback("net_update_end", collect_players)
+client.set_event_callback("run_command", function() run_resolver("run_command") end)
+client.set_event_callback("pre_render", refresh_pending_animations)
+local function reset_player(e)
+    local index = client.userid_to_entindex(e.userid)
+    if not index or index == 0 then index = teamsolver_run.users[e.userid] end
+    if index and index > 0 then
+        release_player(index, true)
+        teamsolver_run.players[index], teamsolver_run.blocked[index], teamsolver_run.notes[index] = nil, nil, nil
+        teamsolver_run.generation[index] = (teamsolver_run.generation[index] or 0) + 1
+        teamsolver_run.users[e.userid] = index
+    end
+end
+client.set_event_callback("player_connect_full", reset_player)
+client.set_event_callback("player_spawn", reset_player)
+client.set_event_callback("player_disconnect", reset_player)
+
+-- force clantag shit
+local applied_clantag
+local shots, shot_queue, impact_shot = {}, {}, nil
+
+local function clear_shots()
+    shots, shot_queue, impact_shot = {}, {}, nil
+end
+
+local function update_clantag()
+    local local_player = entity.get_local_player()
+    if ui.get(general) and not ui.get(off_clan) and local_player ~= nil and local_player > 0 then
+        if applied_clantag ~= "TeamAlpha" then
+            client.set_clan_tag("TeamAlpha")
+            applied_clantag = "TeamAlpha"
+        end
+    elseif applied_clantag ~= nil then
+        client.set_clan_tag("")
+        applied_clantag = nil
+    end
+end
+
+-- ui upd
+local resolver_stamp
+local function update_ui()
+    local enabled = ui.get(general)
+    local mode = ui.get(resolver_type)
+    if not teamsolver_core.mode(mode) then
+        ui.set(resolver_type, "Automatic")
+        return
+    end
+    local prediction_mode = ui.get(prediction)
+    ui.set_visible(resolver_type, enabled)
+    ui.set_visible(unused_hint, enabled)
+    ui.set_visible(prediction, enabled)
+    ui.set_visible(learn, enabled)
+    ui.set_visible(modes, enabled)
+    ui.set_visible(consolelog, enabled)
+    ui.set_visible(extrapolation_ticks, enabled and prediction_mode == "Extrapolation")
+    ui.set_visible(lagcomp_prediction, enabled and prediction_mode == "Extrapolation")
+    ui.set_visible(brute_safety, enabled and prediction_mode == "Brute Force")
+    ui.set_visible(console_filter, enabled)
+    local stamp = tostring(enabled) .. ":" .. mode .. ":" .. tostring(defensive_on()) .. ":" .. tostring(ui.get(keep_yaw))
+    if stamp ~= resolver_stamp then
+        reset_resolver()
+        reset_stats()
+        clear_shots()
+        resolver_stamp = stamp
+        if enabled then detail(ui.get(resolver_type) .. " enabled | valid angles apply automatically | keep angle: " .. tostring(ui.get(keep_yaw))) end
+    end
+    if not enabled then clear_shots() end
+    update_clantag()
+end
+
+ui.set_callback(general, update_ui)
+ui.set_callback(resolver_type, update_ui)
+ui.set_callback(modes, update_ui)
+ui.set_callback(prediction, update_ui)
+ui.set_callback(consolelog, update_ui)
+ui.set_callback(off_clan, update_ui)
+ui.set_callback(off_details, update_ui)
+ui.set_callback(keep_yaw, update_ui)
+ui.set_callback(console_filter, function()
+    local ok, message = teamsolver_debug.filter(ui.get(console_filter))
+    if not ok then log(message, 245, 164, 126) end
+end)
+client.set_event_callback("post_config_load", function()
+    resolver_stamp = nil
+    update_ui()
+    local ok, message = teamsolver_debug.filter(ui.get(console_filter))
+    if not ok then log(message, 245, 164, 126) end
+end)
+update_ui()
+do
+    local ok, message = teamsolver_debug.filter(ui.get(console_filter))
+    if not ok then log(message, 245, 164, 126) end
+end
+client.set_event_callback("paint_ui", teamsolver_debug.pump)
+
+-- watermark
+local water_time = globals.realtime()
+local water_cache = {}
+local frame_time, fps_time, fps_value = nil, 0, 0
+local water_drag = {active = false, over = false, left = false, right = false, dirty = false}
+local water_pos
+local water_key = "teamsolver.watermark.pos"
+
+if database and type(database.read) == "function" then
+    local ok, pos = pcall(database.read, water_key)
+    local px = ok and type(pos) == "table" and teamsolver_num(pos.x) or nil
+    local py = ok and type(pos) == "table" and teamsolver_num(pos.y) or nil
+    if px and py and px >= 0 and px <= 1 and py >= 0 and py <= 1 then
+        water_pos = {x = px, y = py}
+    end
+end
+
+local function save_water()
+    if not water_drag.dirty or not database or type(database.write) ~= "function" then return end
+    local ok = pcall(database.write, water_key, water_pos or false)
+    if ok then water_drag.dirty = false end
+end
+
+local function water_move(sw, sh, w, h)
+    local home_x, home_y = math.floor((sw - w) * 0.5), sh - h - 20
+    local x = water_pos and math.floor(water_pos.x * sw - w * 0.5 + 0.5) or home_x
+    local y = water_pos and math.floor(water_pos.y * sh - h * 0.5 + 0.5) or home_y
+    local max_x, max_y = sw - w - 8, sh - h - 8
+    x, y = teamsolver_clamp(x, 8, max_x), teamsolver_clamp(y, 8, max_y)
+    local left, right = client.key_state(0x01), client.key_state(0x02)
+    local mx, my = ui.mouse_position()
+    local menu_open = ui.is_menu_open()
+    local over = false
+
+    if menu_open and type(mx) == "number" and type(my) == "number" then
+        over = mx >= x and mx <= x + w and my >= y and my <= y + h
+        local menu_x, menu_y = ui.menu_position()
+        local menu_w, menu_h = ui.menu_size()
+        if mx >= menu_x and mx <= menu_x + menu_w and my >= menu_y and my <= menu_y + menu_h then
+            over = false
+        end
+
+        if over and right and not water_drag.right then
+            water_pos, water_drag.active = nil, false
+            water_drag.dirty = true
+            x, y = home_x, home_y
+            save_water()
+        elseif over and left and not water_drag.left then
+            water_drag.active = true
+            water_drag.dx, water_drag.dy = mx - x, my - y
+        end
+
+        if water_drag.active and left then
+            local old_x, old_y = x, y
+            x, y = mx - water_drag.dx, my - water_drag.dy
+            if math.abs(x - home_x) <= 10 then x = home_x end
+            if math.abs(y - home_y) <= 8 then y = home_y end
+            x = math.floor(teamsolver_clamp(x, 8, max_x) + 0.5)
+            y = math.floor(teamsolver_clamp(y, 8, max_y) + 0.5)
+            if x ~= old_x or y ~= old_y then
+                water_pos = {x = (x + w * 0.5) / sw, y = (y + h * 0.5) / sh}
+                water_drag.dirty = true
+            end
+        end
+    end
+
+    if water_drag.active and (not left or not menu_open) then
+        water_drag.active = false
+        save_water()
+    end
+    water_drag.over = menu_open and (over or water_drag.active)
+    water_drag.left, water_drag.right = left, right
+
+    if water_drag.active and x == home_x then
+        renderer.line(math.floor(sw * 0.5), 8, math.floor(sw * 0.5), sh - 8,
+            accent[1], accent[2], accent[3], 42)
+    end
+    return x, y
+end
+
+client.set_event_callback("setup_command", function(cmd)
+    if not ui.get(off_water) and ui.is_menu_open() and water_drag.over then
+        cmd.in_attack, cmd.in_attack2 = 0, 0
+    end
+    run_resolver("setup_command")
+end)
+
+
+local function water_fps(now)
+    local dt = globals.absoluteframetime()
+    if type(dt) == "number" and dt == dt and dt > 0 and dt < math.huge then
+        local speed = 1 - math.exp(-dt * 5)
+        frame_time = frame_time and frame_time + (dt - frame_time) * speed or dt
+        if now >= fps_time then
+            fps_value = math.min(9999, math.floor(1 / frame_time + 0.5))
+            fps_time = now + 0.25
+        end
+    end
+    return fps_value
+end
+
+-- no svg stroke
+local function water_rgba(key, w, h, pixel)
+    if water_cache[key] == nil then
+        local rows = {}
+        for py = 0, h * 2 - 1 do
+            local row = {}
+            for px = 0, w * 2 - 1 do
+                local r, g, b, a = pixel((px + 0.5) * 0.5, (py + 0.5) * 0.5)
+                row[px + 1] = string.char(
+                    math.floor(r + 0.5), math.floor(g + 0.5),
+                    math.floor(b + 0.5), math.floor(a + 0.5))
+            end
+            rows[py + 1] = table.concat(row)
+        end
+        local ok, id = pcall(renderer.load_rgba, table.concat(rows), w * 2, h * 2)
+        water_cache[key] = ok and id or false
+    end
+    return water_cache[key] or nil
+end
+
+local function water_cover(distance)
+    return math.max(0, math.min(1, 0.5 - distance * 2))
+end
+
+local function water_shape(px, py, x, y, w, h, radius)
+    local dx = math.abs(px - x - w * 0.5) - (w * 0.5 - radius)
+    local dy = math.abs(py - y - h * 0.5) - (h * 0.5 - radius)
+    local outside = math.sqrt(math.max(dx, 0) ^ 2 + math.max(dy, 0) ^ 2)
+    return water_cover(outside + math.min(math.max(dx, dy), 0) - radius)
+end
+
+local function water_line(px, py, line)
+    local dx, dy = line[3] - line[1], line[4] - line[2]
+    local dot = ((px - line[1]) * dx + (py - line[2]) * dy) / (dx * dx + dy * dy)
+    dot = math.max(0, math.min(1, dot))
+    local x, y = px - line[1] - dot * dx, py - line[2] - dot * dy
+    return water_cover(math.sqrt(x * x + y * y) - 0.6)
+end
+
+local water_lines = {
+    fps = {{1, 10, 4, 6}, {4, 6, 7, 8}, {7, 8, 11, 2}, {8, 2, 11, 2}, {11, 2, 11, 5}},
+    ping = {{2, 8, 2, 10}, {6, 5, 6, 10}, {10, 2, 10, 10}},
+    clock = {{6, 3.5, 6, 6}, {6, 6, 8, 7}}
+}
+
+local function water_icon(kind, x, y, fade)
+    local lines = water_lines[kind]
+    local id = water_cache[kind]
+    if id == nil then
+        id = water_rgba(kind, 12, 12, function(px, py)
+            local cover = 0
+            if kind == "clock" then
+                local distance = math.abs(math.sqrt((px - 6) ^ 2 + (py - 6) ^ 2) - 4.5)
+                cover = water_cover(distance - 0.6)
+            end
+            for i = 1, #lines do cover = math.max(cover, water_line(px, py, lines[i])) end
+            return 255, 255, 255, cover * 255
+        end)
+    end
+    if id then
+        renderer.texture(id, x, y, 10, 10, accent[1], accent[2], accent[3], 220 * fade, "f")
+    else
+        if kind == "clock" then
+            renderer.circle_outline(x + 5, y + 5, accent[1], accent[2], accent[3], 220 * fade, 3.75, 0, 1, 1)
+        end
+        for i = 1, #lines do
+            local line = lines[i]
+            renderer.line(x + line[1] * 5/6, y + line[2] * 5/6, x + line[3] * 5/6, y + line[4] * 5/6,
+                accent[1], accent[2], accent[3], 220 * fade)
+        end
+    end
+end
+
+-- fallback when a texture fails
+local function water_round(x, y, w, h, radius, r, g, b, a)
+    radius = math.min(radius, w * 0.5, h * 0.5)
+    for row = 0, h - 1 do
+        local edge = math.max(0, math.abs(row + 0.5 - h * 0.5) - (h * 0.5 - radius))
+        local cut = math.max(0, math.ceil(radius - math.sqrt(math.max(0, radius * radius - edge * edge)) - 0.5))
+        renderer.rectangle(x + cut, y + row, w - cut * 2, 1, r, g, b, a)
+    end
+end
+
+-- colors get blended before the texture is loaded
+local function water_mix(r, g, b, a, cr, cg, cb, ca)
+    return r * (1 - ca) + cr * ca, g * (1 - ca) + cg * ca,
+        b * (1 - ca) + cb * ca, a * (1 - ca) + ca
+end
+
+local function water_bg(x, y, w, h, brand_w, marks, fade)
+    local key = string.format("bg:%d:%d:%d", w, h, brand_w)
+    local id = water_cache[key]
+    if id == nil then
+        id = water_rgba(key, w, h, function(px, py)
+            local outer = water_shape(px, py, 0, 0, w, h, 5)
+            local inner = water_shape(px, py, 1, 1, w - 2, h - 2, 4)
+            local a = outer * 0.94
+            local r, g, b = 13 * a, 14 * a, 17 * a
+            local brand = inner * math.max(0, math.min(1, (brand_w - px) * 2 + 0.5))
+            r, g, b, a = water_mix(r, g, b, a, 21, 34, 22, brand * 0.58)
+            r, g, b, a = water_mix(r, g, b, a, 140, 245, 130, math.max(0, outer - inner) * 0.18)
+            local line = water_shape(px, py, brand_w - 0.5, 5, 1, h - 10, 0)
+            r, g, b, a = water_mix(r, g, b, a, accent[1], accent[2], accent[3], line * 0.55)
+            for i = 1, #marks do
+                line = water_shape(px, py, marks[i] - 0.5, 9, 1, h - 18, 0)
+                r, g, b, a = water_mix(r, g, b, a, 140, 180, 137, line * 0.16)
+            end
+            if a <= 0 then return 0, 0, 0, 0 end
+            return math.min(255, r / a), math.min(255, g / a), math.min(255, b / a), a * 255
+        end)
+    end
+
+    local shadow_key = string.format("shadow:%d:%d", w, h)
+    local shadow = water_cache[shadow_key]
+    if shadow == nil then
+        shadow = water_rgba(shadow_key, w + 2, h, function(px, py)
+            return 255, 255, 255, water_shape(px, py, 0, 0, w + 2, h, 6) * 255
+        end)
+    end
+    if shadow then
+        renderer.texture(shadow, x - 1, y + 2, w + 2, h, 0, 0, 0, 32 * fade, "f")
+    else
+        water_round(x - 1, y + 2, w + 2, h, 6, 0, 0, 0, 32 * fade)
+    end
+    if id then
+        renderer.texture(id, x, y, w, h, 255, 255, 255, 255 * fade, "f")
+    else
+        water_round(x, y, w, h, 5, 140, 245, 130, 46 * fade)
+        water_round(x + 1, y + 1, w - 2, h - 2, 4, 13, 14, 17, 245 * fade)
+        renderer.line(x + brand_w, y + 5, x + brand_w, y + h - 5,
+            accent[1], accent[2], accent[3], 140 * fade)
+        for i = 1, #marks do
+            renderer.line(x + marks[i], y + 9, x + marks[i], y + h - 9, 140, 180, 137, 40 * fade)
+        end
+    end
+end
+
+-- each font centered on its own
+local function water_text(x, y, h, text, flags, r, g, b, fade, width)
+    local _, th = renderer.measure_text(flags, text)
+    renderer.text(x, y + math.floor((h - th) * 0.5), r, g, b, 255 * fade, flags, width or 0, text)
+end
+
+local function water_stat(x, y, w, h, kind, value, unit, fade)
+    local vw = renderer.measure_text("", value)
+    local uw = unit ~= "" and renderer.measure_text("", unit) or 0
+    local space = unit ~= "" and 4 or 0
+    local start = x + math.floor((w - 10 - 6 - vw - space - uw) * 0.5)
+    water_icon(kind, start, y + (h - 10) * 0.5, fade)
+    water_text(start + 16, y, h, value, "", 234, 234, 234, fade)
+    if unit ~= "" then
+        water_text(start + 16 + vw + space, y, h, unit, "", 154, 164, 153, fade)
+    end
+end
+
+local function draw_watermark()
+    if ui.get(off_water) then
+        water_drag.active, water_drag.over = false, false
+        water_drag.left, water_drag.right = client.key_state(0x01), client.key_state(0x02)
+        save_water()
+        return
+    end
+    local sw, sh = client.screen_size()
+    if sw == nil or sh == nil or sw < 100 or sh < 80 then return end
+    local now = globals.realtime()
+    local fps = tostring(water_fps(now))
+    local fade = math.min(1, math.max(0, (now - water_time) * 4))
+    if fade <= 0 then return end
+    local hours, minutes = client.system_time()
+    local clock = string.format("%02d:%02d", hours, minutes)
+    local ping = tostring(math.floor(math.max(0, client.latency() or 0) * 1000 + 0.5))
+    local team_w = renderer.measure_text("b", "Team")
+    local solver_w = renderer.measure_text("b", "Solver")
+    local build_w = renderer.measure_text("-", "alpha")
+    local brand_w = team_w + solver_w + build_w + 28
+    local fps_w = renderer.measure_text("", "9999 fps") + 32
+    local ping_w = math.max(renderer.measure_text("", "999 ms"), renderer.measure_text("", ping .. " ms")) + 32
+    local clock_w = renderer.measure_text("", "00:00") + 32
+    local height = 24
+    local show_build, show_fps, show_ping, show_clock = true, true, true, true
+    local total = brand_w + fps_w + ping_w + clock_w
+
+    -- on small screens name stays
+    if total > sw - 32 then total, show_clock = total - clock_w, false end
+    if total > sw - 32 then
+        total, brand_w, show_build = total - build_w - 8, brand_w - build_w - 8, false
+    end
+    if total > sw - 32 then total, show_ping = total - ping_w, false end
+    if total > sw - 32 then total, show_fps = total - fps_w, false end
+    if total > sw - 32 then total, brand_w = sw - 32, sw - 32 end
+
+    -- dragging while menu open
+    local x, y = water_move(sw, sh, total, height)
+    local left = x
+    local marks = {}
+    local edge = brand_w
+    if show_fps then
+        edge = edge + fps_w
+        if show_ping or show_clock then marks[#marks + 1] = edge end
+    end
+    if show_ping then
+        edge = edge + ping_w
+        if show_clock then marks[#marks + 1] = edge end
+    end
+    water_bg(x, y, total, height, brand_w, marks, fade)
+
+    local text_room = brand_w - 20
+    water_text(x + 10, y, height, "Team", "b", accent[1], accent[2], accent[3], fade, math.min(team_w + 2, text_room))
+    if text_room > team_w then
+        water_text(x + 10 + team_w, y, height, "Solver", "b", 234, 234, 234, fade, text_room - team_w)
+    end
+    if show_build then
+        water_text(x + 18 + team_w + solver_w, y, height, "alpha", "-", 135, 167, 132, fade)
+    end
+    x = x + brand_w
+    if show_fps then
+        water_stat(x, y, fps_w, height, "fps", fps, "fps", fade)
+        x = x + fps_w
+    end
+    if show_ping then
+        water_stat(x, y, ping_w, height, "ping", ping, "ms", fade)
+        x = x + ping_w
+    end
+    if show_clock then water_stat(x, y, clock_w, height, "clock", clock, "", fade) end
+    if water_drag.over then
+        local hint = water_drag.active and "dragging" or "drag to move / RMB to reset"
+        local hw, hh = renderer.measure_text("-", hint)
+        local hint_y = y > hh + 10 and y - hh - 5 or y + height + 5
+        local hint_x = teamsolver_clamp(left + math.floor((total - hw) * 0.5), 8, math.max(8, sw - hw - 8))
+        water_text(hint_x, hint_y, hh, hint, "-", 153, 179, 150, fade, math.min(hw + 3, sw - hint_x - 8))
+    end
+end
+
+client.set_event_callback("paint_ui", draw_watermark)
+client.set_event_callback("paint", update_clantag)
+
+-- trashtalk
+local trashtalk_msg = {
+    "web > teamsolver.lol",
+    "tg > t.me/teamsolver",
+    "1",
+    "ez",
+    "bot",
+    "quit",
+    "teamsolver best",
+    "P1 AIM EZZZ",
+    "XDDDDDDDDDD BRO QUIT NGA",
+    "u dogshit",
+    "bro delete this game",
+    "even defensive cant save you",
+    "walkbot",
+    "fix iq",
+    "fix cfg",
+    "fix antiaim",
+    "fix your life",
+    "im raping your mother",
+    "start bodyaiming me bot",
+    "exploits cant save you",
+    "uninstall and rethink",
+    "got resolvered",
+    "warmup is over right?",
+    "i connected to community server, not a bot match"
+}
+
+client.set_event_callback("player_death", function(e)
+    reset_player(e)
+    player_died(e)
+    if client.userid_to_entindex(e.userid) == entity.get_local_player() then restore_all(true) end
+    if not ui.get(general) or ui.get(off_trash) then return end
+    local local_player = entity.get_local_player()
+    if local_player == nil or local_player == 0 then return end
+    local victim = client.userid_to_entindex(e.userid)
+    local attacker = client.userid_to_entindex(e.attacker)
+    if victim > 0 and attacker == local_player and victim ~= local_player and entity.is_enemy(victim) then
+        client.exec('say "' .. trashtalk_msg[client.random_int(1, #trashtalk_msg)] .. '"')
+    end
+end)
+
+-- console logs
+local hitgroups = {
+    [0] = "generic", "head", "chest", "stomach", "left arm", "right arm",
+    "left leg", "right leg", "neck", "unknown", "gear"
+}
+
+local function clean_text(text)
+    return tostring(text or "unknown"):gsub("[%z\1-\31\127]", " ")
+end
+
+local function log_parts(parts, quiet)
+    local text = {}
+    for i = 1, #parts do text[#text + 1] = parts[i][4] end
+    teamsolver_debug.append(table.concat(text))
+    if quiet then return end
+    for i = 1, #parts do
+        local part = parts[i]
+        client.color_log(part[1], part[2], part[3], part[4] .. (i < #parts and "\0" or ""))
+    end
+end
+
+local function shot_spread(shot, e)
+    if not shot.eye or not shot.aim then return nil end
+    local ix, iy, iz = teamsolver_num(e.x), teamsolver_num(e.y), teamsolver_num(e.z)
+    if not ix or not iy or not iz then return nil end
+    local ax, ay, az = shot.aim.x - shot.eye.x, shot.aim.y - shot.eye.y, shot.aim.z - shot.eye.z
+    local bx, by, bz = ix - shot.eye.x, iy - shot.eye.y, iz - shot.eye.z
+    if ax * ax + ay * ay + az * az < 0.001 or bx * bx + by * by + bz * bz < 0.001 then return nil end
+    local cx, cy, cz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+    return teamsolver_num(math.deg(math.atan2(math.sqrt(cx * cx + cy * cy + cz * cz), ax * bx + ay * by + az * bz)))
+end
+
+client.set_event_callback("aim_fire", function(e)
+    if not ui.get(general) or e.id == nil then return end
+    local now = globals.realtime()
+    for id, shot in pairs(shots) do
+        if now - shot.time > 8 then shots[id] = nil end
+    end
+    local queue = {}
+    for i = 1, #shot_queue do
+        if shots[shot_queue[i]] then queue[#queue + 1] = shot_queue[i] end
+    end
+    shot_queue = queue
+
+    local ex, ey, ez = client.eye_position()
+    ex, ey, ez = teamsolver_num(ex), teamsolver_num(ey), teamsolver_num(ez)
+    local ax, ay, az = teamsolver_num(e.x), teamsolver_num(e.y), teamsolver_num(e.z)
+    local flags = {}
+    for _, flag in ipairs({"boosted", "high_priority", "interpolated", "extrapolated", "teleported"}) do
+        if e[flag] then flags[#flags + 1] = flag end
+    end
+    shots[e.id] = {
+        id = e.id, time = now,
+        target_name = e.target and entity.get_player_name(e.target) or "unknown", wanted_target = e.target,
+        hit_chance = teamsolver_num(e.hit_chance),
+        resolver = resolver_snapshot(e.target, teamsolver_num(e.tick)),
+        wanted_group = teamsolver_num(e.hitgroup), wanted_damage = teamsolver_num(e.damage),
+        tick = teamsolver_num(e.tick), backtrack = teamsolver_num(e.backtrack),
+        fire_tick = teamsolver_num(e.tick),
+        flags = #flags > 0 and table.concat(flags, ",") or "none",
+        eye = ex and ey and ez and {x = ex, y = ey, z = ez} or nil,
+        aim = ax and ay and az and {x = ax, y = ay, z = az} or nil
+    }
+    shot_queue[#shot_queue + 1] = e.id
+end)
+
+client.set_event_callback("weapon_fire", function(e)
+    if not ui.get(general) then return end
+    local local_player = entity.get_local_player()
+    if not local_player or local_player == 0 or client.userid_to_entindex(e.userid) ~= local_player then return end
+    impact_shot = nil
+    local now = globals.realtime()
+    local window = math.min(3, math.max(0.5, (client.latency() or 0) * 2 + 0.5))
+    while #shot_queue > 0 do
+        local id = table.remove(shot_queue, 1)
+        local shot = shots[id]
+        if shot and not shot.done and not shot.fired and now - shot.time <= window then
+            shot.fired, shot.fire_time = true, now
+            impact_shot = shot
+            break
+        end
+    end
+end)
+
+client.set_event_callback("bullet_impact", function(e)
+    if not ui.get(general) then return end
+    local local_player = entity.get_local_player()
+    if not local_player or local_player == 0 or client.userid_to_entindex(e.userid) ~= local_player then return end
+    local shot = impact_shot
+    if not shot or shot.spread ~= nil or globals.realtime() - shot.fire_time > 0.25 then return end
+    shot.spread = shot_spread(shot, e) 
+end)
+
+local log_styles = {
+    team = {accent, {106, 224, 235}}, white = {{222, 225, 232}, {236, 238, 244}},
+    hit = {{112, 178, 245}, {65, 107, 184}}, killed = {{126, 229, 151}, {58, 165, 92}},
+    missed = {{243, 104, 112}, {241, 157, 86}}, died = {{247, 223, 122}, {240, 166, 64}},
+    gray = {{152, 156, 168}}
+}
+local reason_text = {["?"] = "Resolver(?)", resolver = "Resolver", spread = "Spread",
+    ["prediction error"] = "Prediction error", death = "Death", unknown = "Unknown"}
+
+local function log_name(index)
+    return clean_text(index and entity.get_player_name(index) or "unknown")
+end
+
+local function bt_ticks(shot)
+    local spent = shot and teamsolver_num(shot.fire_tick)
+    if spent then return math.max(0, globals.tickcount() - spent) end
+    return math.max(0, math.floor((teamsolver_num(shot and shot.backtrack) or 0) + 0.5))
+end
+
+-- bt + hc + spread at the end
+local function shot_info(ticks, chance, spread)
+    local ms = math.floor(ticks * globals.tickinterval() * 1000 + 0.5)
+    local text = string.format(" [ bt: %dt / %dms // hc: %s // spread: %s ]", ticks, ms,
+        chance and string.format("%.0f%%", chance) or "n/a",
+        spread and string.format("%.3f", spread) or "n/a")
+    return span(log_styles.gray[1], log_styles.gray[1], text)
+end
+
+local function print_shot(e, hit, shot)
+    local target = log_name(e.target or (shot and shot.wanted_target))
+    local group = hitgroups[e.hitgroup or (shot and shot.wanted_group) or 0] or "body"
+    local chance = teamsolver_num(e.hit_chance) or (shot and shot.hit_chance)
+    local spread = shot and teamsolver_num(shot.spread)
+    local ticks = bt_ticks(shot)
+    local health = hit and teamsolver_num(e.health)
+    local killed = hit and health == 0
+    local style = hit and (killed and log_styles.killed or log_styles.hit) or log_styles.missed
+    local parts = {span(accent, accent, "[Team"), span(log_styles.white[1], log_styles.white[2], "Alpha] ")}
+    if hit then
+        local damage = math.floor((teamsolver_num(e.damage) or 0) + 0.5)
+        parts[#parts + 1] = span(style[1], style[2], killed and "Killed " or "Hit ")
+        parts[#parts + 1] = span(log_styles.white[1], log_styles.white[2], target)
+        parts[#parts + 1] = span(style[1], style[1], " in ")
+        parts[#parts + 1] = span(style[1], style[1], group)
+        parts[#parts + 1] = span(style[1], style[1], " for " .. damage .. "hp")
+    else
+        local reason = reason_text[e.reason] or clean_text(e.reason or "Unknown")
+        reason = reason:gsub("^%l", string.upper)
+        parts[#parts + 1] = span(style[1], style[2], "Missed ")
+        parts[#parts + 1] = span(log_styles.white[1], log_styles.white[2], target)
+        parts[#parts + 1] = span(style[1], style[1], " in ")
+        parts[#parts + 1] = span(style[1], style[1], group)
+        parts[#parts + 1] = span(style[1], style[1], " due to ")
+        parts[#parts + 1] = span(style[1], style[2], reason)
+    end
+    parts[#parts + 1] = shot_info(ticks, chance, spread)
+    log_parts(parts, not ui.get(consolelog))
+end
+
+local function log_shot(e, hit)
+    local shot = e.id ~= nil and shots[e.id] or nil
+    if shot and shot.done then return end
+    local copy = {
+        id = e.id, target = e.target, hitgroup = e.hitgroup, damage = e.damage,
+        hit_chance = e.hit_chance, reason = e.reason, health = e.health
+    }
+    local set = shots
+    if shot then shot.done = true end
+    local function finish()
+        if shots ~= set or not ui.get(general) then return end
+        if shot and shots[copy.id] ~= shot then return end
+        print_shot(copy, hit, shot)
+        record_result(shot, hit, copy.reason, copy.damage)
+        detail_shot(shot, hit, copy)
+        if shot then shots[copy.id] = nil end
+    end
+    if shot and shot.spread == nil then
+        client.delay_call(0.1, finish) 
+    else
+        finish()
+    end
+end
+
+local function player_died(e)
+    local me = entity.get_local_player()
+    local victim = client.userid_to_entindex(e.userid)
+    if not me or me == 0 or victim ~= me then return end
+    if e.attacker == me then return end
+    local group = hitgroups[e.hitgroup or 0] or "body"
+    local damage = math.floor((teamsolver_num(e.dmg_health) or 0) + 0.5)
+    local killer = client.userid_to_entindex(e.attacker)
+    local est = "n/a"
+    local yaw = look_yaw()
+    if killer and killer > 0 and yaw then
+        local x, y = entity.get_origin(killer)
+        local mx, my = entity.get_origin(me)
+        x, y, mx, my = teamsolver_num(x), teamsolver_num(y), teamsolver_num(mx), teamsolver_num(my)
+        if x and y and mx and my then
+            local diff = math.abs(teamsolver_yaw(math.deg(math.atan2(my - y, mx - x)) - yaw))
+            -- est backtrack cus this fucking stupid game dont tell enemys bt
+            local ticks = math.floor(teamsolver_clamp(diff / 2, 0, 16) + 0.5)
+            est = string.format("%dt / %dms", ticks, math.floor(ticks * globals.tickinterval() * 1000 + 0.5))
+        end
+    end
+    local style = log_styles.died
+    local parts = {span(accent, accent, "[Team"), span(log_styles.white[1], log_styles.white[2], "Alpha] "),
+        span(style[1], style[2], "Died by shot in "), span(style[1], style[1], group),
+        span(log_styles.white[1], log_styles.white[1], " for " .. damage .. "hp")}
+    local info = string.format(" [ Killer: %s // est. bt: %s ]",
+        killer and killer > 0 and log_name(killer) or "world", est)
+    parts[#parts + 1] = span(log_styles.gray[1], log_styles.gray[1], info)
+    log_parts(parts, not ui.get(consolelog))
+end
+
+client.set_event_callback("aim_hit", function(e) log_shot(e, true) end)
+client.set_event_callback("aim_miss", function(e) log_shot(e, false) end)
+client.set_event_callback("round_start", function()
+    if teamsolver_run.results > teamsolver_run.reported then summary() end
+    reset_resolver()
+    clear_shots()
+    teamsolver_debug.flush(true)
+end)
+client.set_event_callback("level_init", function()
+    reset_resolver()
+    reset_stats()
+    teamsolver_run.users, teamsolver_run.generation = {}, {}
+    clear_shots()
+    applied_clantag = nil
+end)
+client.set_event_callback("cs_game_disconnected", function()
+    if teamsolver_run.results > teamsolver_run.reported then summary() end
+    reset_resolver()
+    reset_stats()
+    teamsolver_run.users, teamsolver_run.generation = {}, {}
+    clear_shots()
+    if applied_clantag ~= nil then client.set_clan_tag("") end
+    applied_clantag = nil
+    teamsolver_debug.flush(true)
+end)
+
+client.set_event_callback("shutdown", function()
+    if teamsolver_run.results > teamsolver_run.reported then summary() end
+    restore_all(true)
+    save_water()
+    clear_shots()
+    if applied_clantag ~= nil then client.set_clan_tag("") end
+    applied_clantag = nil
+    log("Goodbye! Thanks for using " .. name .. ".", 180, 230, 180)
+    teamsolver_debug.flush(true)
+    teamsolver_debug.filter(false)
+end)
+
+log("Welcome! " .. name .. " " .. build .. " by " .. author .. " loaded.")
+log(website .. " | " .. telegram)
